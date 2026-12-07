@@ -486,6 +486,13 @@ Alur yang dijalankan:
    membuka **`fb://feed`**, menutup popup “Nanti”/“Not now”, dan scroll lagi
    sebelum menyerah — jadi layar sisa run sebelumnya tidak langsung jadi
    timeout.
+   Kalau versi Facebook tidak lagi menampilkan pill composer dan memakai
+   tombol **“+”** di header, bot menekan tombol itu lalu memilih
+   **`Postingan`** / **`Post`** pada sheet yang muncul (sheet berisi
+   `Postingan`, `Cerita`, `Reel`, `Siaran langsung`). Tile `Cerita`/`Reel`/
+   `Siaran langsung` tidak pernah ditekan; `Postingan` hanya dipercaya kalau
+   tile lain ikut terlihat, jadi kartu feed berlabel “Postingan” aman. Sheet
+   yang masih terbuka dari run sebelumnya juga langsung dipakai.
 3. tunggu editor muncul (build baru membuka halaman terpisah
    **“Postingan baru” / “Buat postingan baru”**), lalu **tap field tersebut**
    agar fokus. Kalau editor belum muncul, composer di-tap ulang dan field yang
@@ -533,7 +540,8 @@ dikecualikan berdasarkan **element id** Appium (fallback ke
 diketik ke feed, sementara editor baru yang kebetulan punya `bounds` sama tetap
 ditemukan. Locator composer dan tombol Post ada di
 `_composer_prompt_locators()` / `_post_button_locators()` pada `facebook.py`
-bila perlu disesuaikan.
+bila perlu disesuaikan; locator sheet create (“Postingan”) ada di
+`_CREATE_MENU_POST_LABELS` / `_find_create_menu_post()`.
 
 Kalau versi Facebook di HP berbeda (mis. 588.x) dan langkah di atas masih
 timeout, buka dulu file `UI dump: …xml` yang otomatis disimpan saat gagal (path

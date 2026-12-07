@@ -260,6 +260,35 @@ class RevealOnClickElement(FakeElement):
         self.reveal_target.displayed = True
 
 
+class CreateSheetButton(FakeElement):
+    """Header "+" button that opens the create sheet (Postingan/Cerita/...)."""
+
+    def __init__(self, items, **kwargs):
+        super().__init__(**kwargs)
+        self.items = list(items)
+
+    def click(self):
+        super().click()
+        for item in self.items:
+            item.displayed = True
+
+
+class CreateSheetItem(FakeElement):
+    """Item of the create sheet that opens a screen and closes the sheet."""
+
+    def __init__(self, targets, **kwargs):
+        super().__init__(**kwargs)
+        self.targets = list(targets)
+        self.sheet_items = []
+
+    def click(self):
+        super().click()
+        for item in self.sheet_items:
+            item.displayed = False
+        for target in self.targets:
+            target.displayed = True
+
+
 def build_comment_elements(
     *,
     editor_visible=True,
@@ -459,6 +488,134 @@ class CreatePostTests(unittest.TestCase):
         create_post(driver, "Halo")
 
         self.assertEqual(refs["editor"].clicked, 1)
+
+    def _build_create_sheet(
+        self,
+        *,
+        header_label="Buat postingan",
+        post_item="Postingan",
+        markers=("Cerita", "Reel", "Siaran langsung"),
+        button_text="Posting",
+    ):
+        """Return (driver, refs) for a build whose composer is a create sheet."""
+        editor = FakeElement(
+            class_name="android.widget.EditText",
+            resource_id="com.facebook.katana:id/composer_edit_text",
+            displayed=False,
+            element_id="editor-node",
+        )
+        button = FakeElement(
+            text=button_text,
+            content_desc=button_text,
+            class_name="android.widget.Button",
+            displayed=False,
+            element_id="post-button",
+        )
+        metadata = [
+            FakeElement(text=label, displayed=False, element_id=f"sheet-{index}")
+            for index, label in enumerate(markers)
+        ]
+        postingan = CreateSheetItem(
+            [editor, button], text=post_item, displayed=False, element_id="sheet-post"
+        )
+        sheet_items = [postingan, *metadata]
+        postingan.sheet_items = sheet_items
+        header = CreateSheetButton(
+            sheet_items,
+            content_desc=header_label,
+            class_name="android.widget.ImageView",
+            element_id="header-create",
+        )
+        driver = FakeDriver([header, *sheet_items, editor, button])
+        refs = {
+            "header": header,
+            "postingan": postingan,
+            "markers": metadata,
+            "editor": editor,
+            "button": button,
+        }
+        return driver, refs
+
+    def test_create_post_taps_postingan_in_the_create_sheet(self):
+        driver, refs = self._build_create_sheet()
+
+        result = create_post(driver, "Halo dari sheet")
+
+        self.assertTrue(result.posted)
+        self.assertEqual(result.button_text, "Posting")
+        self.assertEqual(refs["header"].clicked, 1)
+        self.assertEqual(refs["postingan"].clicked, 1)
+        for marker in refs["markers"]:
+            self.assertEqual(marker.clicked, 0)
+        self.assertEqual(refs["editor"].text, "Halo dari sheet")
+        self.assertEqual(refs["button"].clicked, 1)
+
+    def test_create_post_opens_the_create_sheet_from_the_header_button(self):
+        # Some builds expose the header "+" only as "Buat", not as the longer
+        # composer prompt, so the composer probe finds nothing at first.
+        driver, refs = self._build_create_sheet(header_label="Buat")
+
+        with mock.patch.object(facebook, "COMPOSER_FIRST_WAIT", 0.02):
+            result = create_post(driver, "Halo menu", timeout=0.5)
+
+        self.assertTrue(result.posted)
+        self.assertEqual(refs["header"].clicked, 1)
+        self.assertEqual(refs["postingan"].clicked, 1)
+        self.assertEqual(refs["editor"].text, "Halo menu")
+
+    def test_create_post_handles_the_create_sheet_in_english(self):
+        driver, refs = self._build_create_sheet(
+            header_label="Create post",
+            post_item="Post",
+            markers=("Story", "Reel", "Live"),
+            button_text="Post",
+        )
+
+        result = create_post(driver, "Hello sheet")
+
+        self.assertTrue(result.posted)
+        self.assertEqual(result.button_text, "Post")
+        self.assertEqual(refs["postingan"].clicked, 1)
+        self.assertEqual(refs["editor"].text, "Hello sheet")
+
+    def test_create_post_reuses_a_create_sheet_left_open(self):
+        driver, refs = self._build_create_sheet()
+        refs["header"].displayed = False
+        for item in [refs["postingan"], *refs["markers"]]:
+            item.displayed = True
+
+        with mock.patch.object(facebook, "COMPOSER_FIRST_WAIT", 0.02):
+            result = create_post(driver, "Halo sisa sheet", timeout=0.5)
+
+        self.assertTrue(result.posted)
+        self.assertEqual(refs["header"].clicked, 0)
+        self.assertEqual(refs["postingan"].clicked, 1)
+        self.assertEqual(refs["editor"].text, "Halo sisa sheet")
+
+    def test_postingan_label_without_the_create_sheet_is_not_tapped(self):
+        # A feed card may contain "Postingan"; without the other sheet tiles it
+        # must not be mistaken for the create-sheet item.
+        label = FakeElement(text="Postingan", element_id="feed-postingan")
+        driver = FakeDriver([label])
+
+        with mock.patch.object(facebook, "COMPOSER_FIRST_WAIT", 0.02):
+            with self.assertRaises(FacebookAutomationError) as ctx:
+                create_post(driver, "Halo", timeout=0.05)
+
+        self.assertIn("post composer", str(ctx.exception))
+        self.assertEqual(label.clicked, 0)
+
+    def test_feed_card_mentioning_buat_is_not_tapped_as_the_create_button(self):
+        card = FakeElement(text="Buat", element_id="feed-create")
+        card.location = {"x": 0, "y": 200}
+        card.size = {"width": 1080, "height": 600}
+        driver = FakeDriver([card])
+
+        with mock.patch.object(facebook, "COMPOSER_FIRST_WAIT", 0.02):
+            with self.assertRaises(FacebookAutomationError):
+                create_post(driver, "Halo", timeout=0.05)
+
+        self.assertEqual(card.clicked, 0)
 
     def test_create_post_handles_separate_composer_page(self):
         class RevealPage(FakeElement):

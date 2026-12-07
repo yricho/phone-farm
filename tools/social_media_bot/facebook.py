@@ -76,6 +76,8 @@ OPTIONAL_TAB_TIMEOUT = 8.0
 EDITOR_FIRST_WAIT = 8.0
 #: Seconds to wait for the composer entry before recovering the feed.
 COMPOSER_FIRST_WAIT = 5.0
+#: Seconds to wait for the header create sheet ("Postingan", "Cerita", ...).
+CREATE_MENU_WAIT = 5.0
 #: Random pause inserted between steps, in seconds.
 DEFAULT_DELAY_RANGE = (3.0, 7.0)
 
@@ -186,9 +188,10 @@ def create_post(
 ) -> PostResult:
     """Open Facebook and publish *post_text* as a new status post.
 
-    Steps: activate the app, tap the "What's on your mind?" composer, type the
-    text, then tap **Post**. A random pause (default **3-7 seconds**) separates
-    every step.
+    Steps: activate the app, tap the "What's on your mind?" composer (on builds
+    without the feed pill: the header "+" button and then its "Postingan" item),
+    type the text, then tap **Post**. A random pause (default **3-7 seconds**)
+    separates every step.
 
     When the composer screen takes a while (or a previous failed run left the app
     on it), the composer is tapped again and the focused field is reused before
@@ -896,7 +899,7 @@ def _open_post_composer(
     high: float,
     logger: logging.Logger,
 ) -> Any:
-    """Tap the feed composer and return the field the post text goes into.
+    """Tap the composer entry and return the field the post text goes into.
 
     Facebook 588+ opens a separate "Buat postingan baru" screen. A previous
     failed run can leave the app on that screen (or reopen it directly), in which
@@ -906,10 +909,20 @@ def _open_post_composer(
     post editor``. When the composer entry itself is missing (feed scrolled away,
     popup on screen, app on another tab) the flow returns to the feed with an
     ``fb://feed`` deep link, dismisses common popups and scrolls to the top.
+
+    On some builds the composer entry is the header "+" button, which opens a
+    create sheet ("Postingan", "Cerita", "Reel", "Siaran langsung") instead of
+    the editor: its "Postingan"/"Post" item is tapped to reach the composer.
     """
 
     _tap_element(driver, composer, logger)
     _pause(low, high, logger, "opening the composer")
+
+    editor = _open_post_composer_from_sheet(
+        driver, composer, timeout, low, high, logger
+    )
+    if editor is not None:
+        return editor
 
     editor = _wait_for_editor(
         driver,
@@ -918,6 +931,14 @@ def _open_post_composer(
         "the post editor",
         exclude=composer,
         required=False,
+    )
+    if editor is not None:
+        return editor
+
+    # The create sheet can take longer than the first editor wait on slow
+    # phones, so look for it once more before re-tapping the composer.
+    editor = _open_post_composer_from_sheet(
+        driver, composer, timeout, low, high, logger
     )
     if editor is not None:
         return editor
@@ -995,13 +1016,26 @@ def _open_post_composer_entry(
     asks UiAutomator to scroll the composer into view, then returns to the feed
     with a deep link, dismisses common popups and scrolls again before giving
     up.
+
+    Some builds have no feed composer pill: the header "+" button opens a create
+    sheet and its "Postingan"/"Post" item leads to the composer. A sheet left
+    open by an earlier run is reused directly.
     """
+
+    entry = _find_create_menu_post(driver)
+    if entry is not None:
+        logger.info("Facebook: create sheet already open; using its Postingan item")
+        return entry
 
     composer = _wait_for_composer_entry(
         driver, min(COMPOSER_FIRST_WAIT, timeout)
     )
     if composer is not None:
         return composer
+
+    entry = _open_create_menu(driver, timeout, logger)
+    if entry is not None:
+        return entry
 
     logger.info("Facebook: composer not visible; scrolling the feed to the top")
     _scroll_to_top(driver, logger, until=_composer_visible)
@@ -1010,6 +1044,10 @@ def _open_post_composer_entry(
     )
     if composer is not None:
         return composer
+
+    entry = _open_create_menu(driver, timeout, logger)
+    if entry is not None:
+        return entry
 
     # Let UiAutomator fling the feed to its beginning and search it on-device;
     # this also works when the feed was scrolled far down.
@@ -1025,6 +1063,10 @@ def _open_post_composer_entry(
     composer = _wait_for_composer_entry(driver, min(timeout, 10.0))
     if composer is not None:
         return composer
+
+    entry = _open_create_menu(driver, timeout, logger)
+    if entry is not None:
+        return entry
 
     raise FacebookAutomationError(
         f"Timed out after {timeout:.0f}s waiting for the post composer"
@@ -1734,6 +1776,197 @@ def _composer_screen_open(driver: Any) -> bool:
     """True when Facebook already shows the full-screen post composer."""
 
     return _find_displayed(driver, _composer_screen_locators()) is not None
+
+
+#: Items of the header create sheet that open a text post. The same sheet also
+#: offers "Cerita"/"Story", "Reel" and "Siaran langsung"/"Live"; those must
+#: never be tapped.
+_CREATE_MENU_POST_LABELS = ("Postingan", "Post")
+
+#: Other tiles of the create sheet. At least two must be visible before the
+#: "Postingan" item is trusted, so a feed card labelled "Postingan" is ignored.
+_CREATE_MENU_MARKER_LABELS = ("Cerita", "Story", "Reel", "Siaran langsung", "Live")
+
+#: Labels of the header "+" button that opens the create sheet. Builds that
+#: expose "Buat postingan"/"Create post" already match the composer prompts;
+#: the shorter labels cover builds whose content-desc is only "Buat"/"Create".
+_CREATE_MENU_ENTRY_LABELS = (
+    "Buat postingan",
+    "Create post",
+    "Create a post",
+    "Buat konten",
+    "Create content",
+    "Buat",
+    "Create",
+)
+
+
+def _exact_label_locators(labels: Sequence[str]) -> List[Locator]:
+    """Locators that match *labels* exactly instead of as a substring."""
+
+    locators: List[Locator] = []
+    for label in labels:
+        escaped = _escape_uiautomator(label)
+        locators.append(
+            (BY_ANDROID_UIAUTOMATOR, f'new UiSelector().text("{escaped}")')
+        )
+        locators.append(
+            (BY_ANDROID_UIAUTOMATOR, f'new UiSelector().description("{escaped}")')
+        )
+        locators.append((BY_ACCESSIBILITY_ID, label))
+    conditions: List[str] = []
+    for label in labels:
+        literal = _xpath_literal(label)
+        conditions.append(f"@text={literal}")
+        conditions.append(f"@content-desc={literal}")
+    locators.append((BY_XPATH, "//*[" + " or ".join(conditions) + "]"))
+    return locators
+
+
+def _is_header_action(driver: Any, element: Any) -> bool:
+    """True when *element* is an icon-sized control of the top app bar.
+
+    A feed card can legitimately contain the text "Buat"/"Create"; only the
+    header may be tapped to open the create sheet. When the driver exposes no
+    geometry the label is trusted.
+    """
+
+    get_size = getattr(driver, "get_window_size", None)
+    if not callable(get_size):
+        return True
+    try:
+        size = get_size()
+        width = int(size.get("width", 0))
+        height = int(size.get("height", 0))
+        location = element.location
+        element_size = element.size
+        element_width = int(element_size.get("width", 0))
+        element_height = int(element_size.get("height", 0))
+    except Exception:
+        return True
+    if width <= 0 or height <= 0 or element_width <= 0 or element_height <= 0:
+        return True
+    center_x = location["x"] + element_width / 2
+    center_y = location["y"] + element_height / 2
+    return (
+        center_y <= height * 0.2
+        and center_x >= width * 0.5
+        and element_width <= width * 0.3
+        and element_height <= height * 0.12
+    )
+
+
+def _find_create_menu_entry(driver: Any) -> Any:
+    """Return the header "+" button that opens the create sheet."""
+
+    for by, value in _exact_label_locators(_CREATE_MENU_ENTRY_LABELS):
+        try:
+            elements = driver.find_elements(by, value)
+        except Exception:
+            continue
+        for element in elements:
+            try:
+                if not element.is_displayed():
+                    continue
+            except Exception:
+                continue
+            if _is_header_action(driver, element):
+                return element
+    return None
+
+
+def _create_menu_markers_visible(driver: Any, minimum: int = 2) -> bool:
+    """True when at least *minimum* non-post tiles of the create sheet show."""
+
+    seen = 0
+    for label in _CREATE_MENU_MARKER_LABELS:
+        if _find_displayed(driver, _exact_label_locators((label,))) is not None:
+            seen += 1
+            if seen >= minimum:
+                return True
+    return False
+
+
+def _find_create_menu_post(driver: Any) -> Any:
+    """Return the sheet's "Postingan"/"Post" item when the sheet is open.
+
+    The item is only trusted when other sheet tiles are visible as well, so a
+    feed card that happens to say "Postingan" is never tapped.
+    """
+
+    item = _find_displayed(driver, _exact_label_locators(_CREATE_MENU_POST_LABELS))
+    if item is None:
+        return None
+    if not _create_menu_markers_visible(driver):
+        return None
+    return item
+
+
+def _wait_for_create_menu_post(driver: Any, timeout: float) -> Any:
+    """Poll for the create sheet's "Postingan" item for at most *timeout*."""
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        item = _find_create_menu_post(driver)
+        if item is not None:
+            return item
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(POLL_INTERVAL)
+
+
+def _open_create_menu(driver: Any, timeout: float, logger: logging.Logger) -> Any:
+    """Open the header create sheet and return its "Postingan" item, if any."""
+
+    item = _find_create_menu_post(driver)
+    if item is not None:
+        return item
+
+    entry = _find_create_menu_entry(driver)
+    if entry is None:
+        return None
+    if not _tap_element(driver, entry, logger):
+        return None
+    logger.info("Facebook: opened the create sheet from the header button")
+    return _wait_for_create_menu_post(driver, min(timeout, CREATE_MENU_WAIT))
+
+
+def _open_post_composer_from_sheet(
+    driver: Any,
+    composer: Any,
+    timeout: float,
+    low: float,
+    high: float,
+    logger: logging.Logger,
+) -> Any:
+    """Tap "Postingan" when the composer entry opened the create sheet."""
+
+    item = _find_create_menu_post(driver)
+    if item is None or item is composer:
+        return None
+
+    logger.info("Facebook: composer entry opened the create sheet; tapping Postingan")
+    if not _tap_element(driver, item, logger):
+        raise FacebookAutomationError(
+            "the Postingan item of the create sheet could not be tapped"
+        )
+    _pause(low, high, logger, "opening the post composer from the create sheet")
+
+    editor = _wait_for_editor(
+        driver,
+        _composer_editor_locators(),
+        timeout,
+        "the post editor",
+        exclude=composer,
+        required=False,
+    )
+    if editor is None:
+        editor = _active_editor(driver, composer)
+    if editor is None:
+        raise FacebookAutomationError(
+            "Postingan was tapped but the post editor did not appear"
+        )
+    return editor
 
 
 def _composer_prompt_locators() -> List[Locator]:
