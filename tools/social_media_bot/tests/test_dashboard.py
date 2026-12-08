@@ -1002,6 +1002,16 @@ class ScreenStreamManagerTests(unittest.TestCase):
 
         self.assertTrue(stream.closed)
 
+    def test_thumbnail_returns_a_small_frame(self):
+        manager = dashboard.ScreenStreamManager(self.bot)
+        self.addCleanup(manager.close_all)
+
+        payload, content_type = manager.thumbnail("d0")
+
+        self.assertTrue(payload)
+        self.assertIn(content_type, {"image/png", "image/jpeg"})
+        self.assertEqual(self.driver.calls, 1)
+
     def test_acquire_rejects_offline_device(self):
         manager = dashboard.ScreenStreamManager(self.bot)
         self.addCleanup(manager.close_all)
@@ -1382,6 +1392,27 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertIn('id="health-check"', body)
         self.assertIn('id="notify-enable"', body)
         self.assertIn('id="btn-theme"', body)
+        self.assertIn('id="btn-console"', body)
+        self.assertIn('id="console"', body)
+        self.assertIn('class="console-side"', body)
+        self.assertIn('id="console-slots"', body)
+        self.assertIn('id="console-grid"', body)
+        self.assertIn('id="console-tile-size"', body)
+        self.assertIn('id="console-preview"', body)
+        self.assertIn('id="console-lowband"', body)
+        self.assertIn('id="console-live"', body)
+        self.assertIn('id="console-live-img"', body)
+        self.assertIn('id="console-text-modal"', body)
+        self.assertIn('id="console-help-modal"', body)
+        self.assertIn('id="console-v2"', body)
+        self.assertIn('data-console-action="snapshot"', body)
+        self.assertIn('data-console-key="home"', body)
+        self.assertIn('icon-check', body)
+        self.assertIn('icon-search', body)
+        self.assertIn('icon-wifi', body)
+        self.assertIn('icon-keyboard', body)
+        self.assertIn("gads.view", body)
+        self.assertIn("dataset.view", body)
         self.assertIn('name="theme-color"', body)
         self.assertIn("dataset.theme", body)
         self.assertIn('class="workspace"', body)
@@ -1398,7 +1429,7 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertNotIn('id="device-search"', body)
         self.assertNotIn('id="btn-live"', body)
         self.assertNotIn('id="screen-modal"', body)
-        self.assertNotIn('modal-backdrop', body)
+        self.assertNotIn('class="modal-backdrop"', body)
 
         status, script = self.request("/static/app.js")
         self.assertEqual(status, 200)
@@ -1416,6 +1447,16 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertIn("maybeNotify", script)
         self.assertIn("applyTheme", script)
         self.assertIn("gads.theme", script)
+        self.assertIn("gads.view", script)
+        self.assertIn("setView", script)
+        self.assertIn("renderConsole", script)
+        self.assertIn("consoleActionDevices", script)
+        self.assertIn("openConsoleLive", script)
+        self.assertIn("CONSOLE_PREVIEW_LIMIT", script)
+        self.assertIn("/stream?interval=", script)
+        self.assertIn("/thumbnail", script)
+        self.assertIn("pollConsolePreview", script)
+        self.assertIn("gads.console.preview", script)
         self.assertIn("closeAccordion", script)
         self.assertIn("setButtonLabel", script)
         self.assertIn("icon(\"x\")", script)
@@ -1432,6 +1473,11 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertIn("display: none !important", styles)
         self.assertNotIn(".devices-grid", styles)
         self.assertIn('[data-screen-size="actual"]', styles)
+        self.assertIn("html[data-view=\"v3\"]", styles)
+        self.assertIn(".console-grid", styles)
+        self.assertIn(".console-tool", styles)
+        self.assertIn(".console-tile.is-selected", styles)
+        self.assertIn(".console-slots", styles)
 
         status, _body = self.request("/static/missing.js")
         self.assertEqual(status, 404)
@@ -1475,6 +1521,23 @@ class DashboardHttpTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get_content_type(), "image/png")
             self.assertEqual(frame, self.screen_driver.frame)
+
+    def test_thumbnail_endpoint(self):
+        status, body = self.request_json("/api/devices/d0/thumbnail")
+        self.assertEqual(status, 409)
+        self.assertIn("not connected", body["error"])
+
+        self.bot.connect_devices(self.rack)
+        with urllib.request.urlopen(
+            self.base + "/api/devices/d0/thumbnail", timeout=3
+        ) as response:
+            frame = response.read()
+            self.assertEqual(response.status, 200)
+            self.assertIn(
+                response.headers.get_content_type(),
+                {"image/png", "image/jpeg"},
+            )
+            self.assertTrue(frame)
 
     def test_stream_endpoint(self):
         status, body = self.request_json("/api/devices/d0/stream")

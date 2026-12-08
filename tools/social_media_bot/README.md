@@ -724,6 +724,11 @@ Fitur:
 - **layout dua kolom**: live screen di kiri dan panel **Control** di kanan berisi
   accordion **Setup rack / Run action / Campaign / Automation / Jobs / Activity**
   (hanya satu panel terbuka pada satu waktu);
+- **Console V3 (opsional)**: tombol **Console V3** di topbar membuka tampilan
+  grid semua HP — sidebar filter + nomor HP, toolbar aksi massal, live
+  thumbnail, pencarian, dan slider ukuran tile. Tampilan klasik V2 tetap
+  default dan tidak berubah; pilihan view disimpan di browser dan bisa
+  dibuka langsung lewat `?view=v3`;
 - **Setup rack di UI**: klik **Scan ADB**, edit slot/UDID/port, tambah/hapus
   device, lalu **Simpan & terapkan** — user tidak perlu mengedit JSON. Dashboard
   bisa start tanpa manifest dan membuatnya dari UI;
@@ -759,6 +764,48 @@ default otomatis (0.3 detik untuk frame adb/MJPEG, 1 detik untuk screenshot
 Appium) dan bisa diatur lewat `--stream-interval` (clamp 0.3–10 detik). Frame
 dikecilkan ke lebar 720 px dan dikirim sebagai JPEG bila Pillow terpasang.
 Baris **Stream** di panel menampilkan sumber frame dan fps.
+
+### Console V3 (grid semua HP)
+
+Tampilan alternatif untuk memantau dan mengendalikan banyak HP sekaligus tanpa
+mengganti dashboard klasik. Buka lewat tombol **Console V3** di topbar, lalu
+kembali lewat **Classic dashboard (V2)** di sidebar. Pilihan view disimpan di
+`localStorage` (`gads.view`); `?view=v3` / `?view=v2` membuka view tertentu
+tanpa mengubah pilihan tersimpan.
+
+Isi tampilan:
+
+- **sidebar**: ringkasan `<online>/<total> online`, toggle **Live preview** dan
+  **Low bandwidth**, filter **All / Online / Offline / Muted**, chip nomor HP
+  (klik untuk fokus ke satu HP), tombol connect, **Add USB phones** (membuka
+  Setup rack di V2 + scan ADB), tema, help, dan tombol balik ke V2;
+- **toolbar**: **Home, Back, Enter, Text, Screenshot, Mute, Close apps,
+  Connect, Off** untuk HP yang dipilih; tanpa pilihan, aksi berlaku ke semua HP
+  online (Connect tanpa pilihan menghubungkan semua HP);
+- **selection bar**: jumlah `N selected`, **Select all online**, **Invert**,
+  **Clear**, dan slider **Tile size** (110–300 px, disimpan di browser);
+- **grid**: setiap tile menampilkan nomor, nama slot, status online/offline,
+  checkbox pilihan, dan thumbnail layar HP. Klik layar membuka modal besar
+  dengan tap/swipe, key Back/Home/Enter, kirim teks, Mute, Close apps, dan
+  Snapshot;
+- **pencarian** di kanan toolbar memfilter berdasarkan slot, UDID, atau port;
+- **Live preview** hanya menyalakan thumbnail untuk tile yang terlihat
+  (IntersectionObserver) dan maksimal **24 tile** sekaligus; tile lain
+  menunggu giliran. Thumbnail diambil lewat
+  `GET /api/devices/<udid>/thumbnail` — satu frame JPEG kecil per permintaan
+  yang di-poll tiap **4 detik** (10 detik saat **Low bandwidth**), bukan satu
+  koneksi MJPEG per tile. Ini penting karena browser membatasi koneksi
+  HTTP/1.1 per host, jadi puluhan stream MJPEG akan antre selamanya. Bila modal
+  live HP itu sedang terbuka, frame stream yang sudah ada dipakai ulang.
+  Matikan **Live preview** bila ingin menghemat CPU/bandwidth; tile tetap bisa
+  dibuka satu per satu lewat modal.
+
+Console memakai `/api/status` dan endpoint yang sudah ada
+(`/api/devices/<udid>/input`, `/audio`, `/screenshot`, `/api/connect`,
+`/api/disconnect`, `/api/apps/close`), ditambah satu endpoint baru
+`/api/devices/<udid>/thumbnail` untuk thumbnail grid. Aksi massal dibatasi
+**4 permintaan paralel** dan hasilnya diringkas di toast (`N HP berhasil`,
+`N gagal`).
 
 ### Live screen interaktif
 
@@ -872,6 +919,7 @@ API yang dipakai UI:
 | `GET` | `/api/logs?since=<id>` | Log baru sejak id tertentu |
 | `GET` | `/api/devices/<udid>/stream?interval=1` | MJPEG live screen (dipakai `<img>`) |
 | `GET` | `/api/devices/<udid>/screenshot` | Satu snapshot PNG (debug/fallback) |
+| `GET` | `/api/devices/<udid>/thumbnail` | Satu frame JPEG kecil untuk live preview grid Console V3 (di-poll, bukan MJPEG) |
 | `POST` | `/api/devices/<udid>/input` | Tap/swipe/teks/key interaktif dengan koordinat fraksi 0–1 |
 | `POST` | `/api/devices/<udid>/audio` | `{"muted": true\|false}` — mute/unmute suara media HP untuk live session |
 | `POST` | `/api/apps/close` | `{"target": "all"\|"<udid>", "platforms": ["facebook", ...]}` — tutup aplikasi platform (job) |

@@ -973,6 +973,11 @@ class DeviceStream:
                 "frame_bytes": len(frame[0]) if frame else 0,
             }
 
+    def latest_frame(self) -> Optional[Tuple[bytes, str]]:
+        """Most recent encoded frame, or ``None`` before the first frame."""
+        with self._condition:
+            return self._frame
+
     def frame_items(self) -> Iterable[Tuple[bytes, str]]:
         """Yield ``(payload, content_type)``; returns when the stream closes."""
         last = -1
@@ -1231,6 +1236,22 @@ class ScreenStreamManager:
             if frame is not None:
                 return frame
         return driver.get_screenshot_as_png()
+
+    def thumbnail(self, udid: str) -> Tuple[bytes, str]:
+        """Return one downscaled ``(payload, content_type)`` frame of *udid*.
+
+        Grid views poll this instead of opening one MJPEG connection per tile:
+        browsers cap HTTP/1.1 connections per host, so dozens of long-lived
+        streams would queue forever. The latest frame of an active stream is
+        reused, otherwise a fresh screenshot is captured and encoded.
+        """
+        with self._lock:
+            stream = self._streams.get(udid)
+        if stream is not None and not stream.closed:
+            frame = stream.latest_frame()
+            if frame is not None:
+                return frame
+        return self.encoder.encode(self.snapshot(udid))
 
     def stream_info(self, udid: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -3284,6 +3305,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if segments[3] == "screenshot":
                     self._serve_screenshot(udid)
                     return
+                if segments[3] == "thumbnail":
+                    self._serve_thumbnail(udid)
+                    return
             self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
@@ -3496,6 +3520,26 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             pass
         finally:
             self.server.state.screen_streams.release(stream, interval)
+
+    def _serve_thumbnail(self, udid: str) -> None:
+        try:
+            payload, content_type = self.server.state.screen_streams.thumbnail(
+                udid
+            )
+        except DeviceNotConnectedError:
+            self._send_json(
+                {"error": "device is not connected"}, HTTPStatus.CONFLICT
+            )
+            return
+        except Exception:
+            logging.getLogger(LOGGER_NAME).warning(
+                "Thumbnail failed for %s", udid, exc_info=True
+            )
+            self._send_json(
+                {"error": "thumbnail unavailable"}, HTTPStatus.BAD_GATEWAY
+            )
+            return
+        self._send_bytes(payload, content_type)
 
     def _serve_screenshot(self, udid: str) -> None:
         try:

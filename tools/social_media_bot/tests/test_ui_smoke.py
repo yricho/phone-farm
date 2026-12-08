@@ -203,6 +203,31 @@ UI_EXPRESSION = r"""
   };
   pause.click();
 
+  const v2View = {
+    view: document.documentElement.dataset.view,
+    overflow: document.documentElement.scrollWidth > innerWidth,
+  };
+  document.getElementById("btn-console").click();
+  const consoleView = {
+    view: document.documentElement.dataset.view,
+    stored: localStorage.getItem("gads.view"),
+    hidden: document.getElementById("console").hidden,
+    tiles: document.querySelectorAll(".console-tile").length,
+    selected: document.getElementById("console-selected").textContent,
+    overflow: document.documentElement.scrollWidth > innerWidth,
+  };
+  const firstCheck = document.querySelector(".console-check");
+  if (firstCheck) firstCheck.click();
+  consoleView.selectedAfter =
+    document.getElementById("console-selected").textContent;
+  document.getElementById("console-clear").click();
+  document.getElementById("console-v2").click();
+  const backView = {
+    view: document.documentElement.dataset.view,
+    hidden: document.getElementById("console").hidden,
+    overflow: document.documentElement.scrollWidth > innerWidth,
+  };
+
   return {
     initialTheme,
     toggled,
@@ -215,6 +240,9 @@ UI_EXPRESSION = r"""
     maxOpen,
     closedOpen: states.closed.filter((item) => item.open).length,
     horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
+    v2View,
+    console: consoleView,
+    back: backView,
   };
 })()
 """
@@ -268,9 +296,12 @@ class DashboardUiSmokeTests(unittest.TestCase):
             [
                 CHROME,
                 "--headless=new",
+                "--no-sandbox",
                 "--disable-gpu",
+                "--disable-dev-shm-usage",
                 "--no-first-run",
                 "--hide-scrollbars",
+                "--remote-allow-origins=*",
                 "--window-size=1280,900",
                 f"--remote-debugging-port={self.debug_port}",
                 f"--user-data-dir={Path(self.tmp.name) / 'chrome'}",
@@ -343,6 +374,18 @@ class DashboardUiSmokeTests(unittest.TestCase):
         self.assertEqual(result["paused"]["pauseIcon"], "none")
         self.assertEqual(result["paused"]["playIcon"], "block")
         self.assertFalse(result["horizontalOverflow"])
+        self.assertEqual(result["v2View"]["view"], "v2")
+        self.assertFalse(result["v2View"]["overflow"])
+        self.assertEqual(result["console"]["view"], "v3")
+        self.assertEqual(result["console"]["stored"], "v3")
+        self.assertFalse(result["console"]["hidden"])
+        self.assertEqual(result["console"]["tiles"], 1)
+        self.assertEqual(result["console"]["selected"], "0 selected")
+        self.assertEqual(result["console"]["selectedAfter"], "1 selected")
+        self.assertFalse(result["console"]["overflow"])
+        self.assertEqual(result["back"]["view"], "v2")
+        self.assertTrue(result["back"]["hidden"])
+        self.assertFalse(result["back"]["overflow"])
 
         self.ws.call(4, "Page.reload", {"ignoreCache": True})
         time.sleep(1.5)

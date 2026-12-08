@@ -17,6 +17,23 @@
       }
       document.documentElement.dataset.theme = theme;
     })();
+    (() => {
+      const key = "gads.view"; /* Keep in sync with VIEW_KEY in app.js. */
+      let view = "v2";
+      try {
+        const saved = localStorage.getItem(key);
+        if (saved === "v2" || saved === "v3") view = saved;
+      } catch (error) {
+        /* localStorage can be unavailable in private mode */
+      }
+      try {
+        const requested = new URLSearchParams(location.search).get("view");
+        if (requested === "v2" || requested === "v3") view = requested;
+      } catch (error) {
+        /* URLSearchParams can be unavailable in exotic browsers */
+      }
+      document.documentElement.dataset.view = view;
+    })();
   </script>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
@@ -143,6 +160,23 @@
       <path d="m3 13 9 5 9-5"></path>
       <path d="m3 17 9 5 9-5"></path>
     </symbol>
+    <symbol id="icon-check" viewBox="0 0 24 24">
+      <path d="m5 12.5 4.5 4.5L19 7.5"></path>
+    </symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24">
+      <circle cx="11" cy="11" r="6.5"></circle>
+      <path d="m16 16 4.5 4.5"></path>
+    </symbol>
+    <symbol id="icon-wifi" viewBox="0 0 24 24">
+      <path d="M3.5 9a13 13 0 0 1 17 0"></path>
+      <path d="M6.5 12.5a8.5 8.5 0 0 1 11 0"></path>
+      <path d="M9.5 16a4 4 0 0 1 5 0"></path>
+      <circle cx="12" cy="19" r="0.9"></circle>
+    </symbol>
+    <symbol id="icon-keyboard" viewBox="0 0 24 24">
+      <rect x="2.5" y="6.5" width="19" height="11" rx="2"></rect>
+      <path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M6 13h.01M9.5 13h.01M13 13h.01M16.5 13h.01M8 16h8"></path>
+    </symbol>
   </svg>
   <header class="topbar">
     <div class="brand">
@@ -186,6 +220,11 @@
               title="Tutup Facebook/Instagram/Threads/X/TikTok di semua HP yang terhubung">
         <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
         <span>Close apps</span>
+      </button>
+      <button id="btn-console" class="btn btn-ghost" type="button"
+              title="Buka tampilan console V3: grid semua HP, pilih banyak HP, aksi massal">
+        <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-apps"></use></svg>
+        <span>Console V3</span>
       </button>
       <button id="btn-theme" class="btn btn-ghost theme-toggle" type="button"
               title="Aktifkan mode terang" aria-label="Mode terang" aria-pressed="false">
@@ -776,6 +815,289 @@
       </section>
     </div>
   </main>
+
+  <div id="console" class="console" hidden aria-label="Console view V3">
+    <button id="console-side-backdrop" class="console-side-backdrop" type="button"
+            aria-label="Tutup panel samping" hidden></button>
+    <aside class="console-side" aria-label="Navigasi console">
+      <div class="console-brand">
+        <span class="console-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false">
+            <rect x="6" y="2.5" width="8.5" height="19" rx="2.2"></rect>
+            <path d="M8.8 6h2.9M8.8 18.5h2.9"></path>
+            <path d="M17.2 8a6 6 0 0 1 0 8M20 5.4a10 10 0 0 1 0 13.2"></path>
+          </svg>
+        </span>
+        <div class="console-brand-text">
+          <strong>PhoneFarm</strong>
+          <span id="console-summary">—</span>
+        </div>
+        <span id="console-online-dot" class="dot dot-off" aria-hidden="true"></span>
+      </div>
+
+      <div class="console-side-scroll">
+        <div class="console-switches">
+          <label class="console-switch" for="console-preview">
+            <span>Live preview</span>
+            <input id="console-preview" type="checkbox" checked>
+            <span class="console-track" aria-hidden="true"><span></span></span>
+          </label>
+          <label class="console-switch" for="console-lowband">
+            <span>Low bandwidth</span>
+            <input id="console-lowband" type="checkbox">
+            <span class="console-track" aria-hidden="true"><span></span></span>
+          </label>
+        </div>
+
+        <section class="console-section" aria-label="Filter device">
+          <div class="console-label">Devices</div>
+          <button type="button" class="console-group is-active" data-console-filter="all">
+            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-apps"></use></svg>
+            <span class="console-group-name">All devices</span>
+            <span id="console-count-all" class="console-count">0</span>
+          </button>
+          <div id="console-slots" class="console-slots" aria-label="Nomor HP"></div>
+          <button type="button" class="console-group" data-console-filter="online">
+            <span class="console-status-dot dot-on" aria-hidden="true"></span>
+            <span class="console-group-name">Online</span>
+            <span id="console-count-online" class="console-count">0</span>
+          </button>
+          <button type="button" class="console-group" data-console-filter="offline">
+            <span class="console-status-dot dot-off" aria-hidden="true"></span>
+            <span class="console-group-name">Offline</span>
+            <span id="console-count-offline" class="console-count">0</span>
+          </button>
+          <button type="button" class="console-group" data-console-filter="muted">
+            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-volume-off"></use></svg>
+            <span class="console-group-name">Muted</span>
+            <span id="console-count-muted" class="console-count">0</span>
+          </button>
+          <p class="console-tip">Klik nomor untuk fokus ke satu HP.</p>
+        </section>
+
+        <section class="console-section" aria-label="Koneksi">
+          <div class="console-label">Connect</div>
+          <button type="button" class="console-link" data-console-cmd="connect">
+            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-plug"></use></svg>
+            <span>Connect all</span>
+          </button>
+          <button type="button" class="console-link" data-console-cmd="disconnect">
+            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-power"></use></svg>
+            <span>Disconnect all</span>
+          </button>
+          <button type="button" class="console-link" id="console-setup">
+            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-plus"></use></svg>
+            <span>Add USB phones</span>
+          </button>
+          <button type="button" class="console-link" data-console-filter="online">
+            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-wifi"></use></svg>
+            <span>Connected phones</span>
+          </button>
+        </section>
+      </div>
+
+      <div class="console-side-footer">
+        <button type="button" class="console-link" id="console-theme">
+          <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-sparkle"></use></svg>
+          <span id="console-theme-label">Light mode</span>
+        </button>
+        <button type="button" class="console-link" id="console-help">
+          <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-info"></use></svg>
+          <span>Help &amp; shortcuts</span>
+        </button>
+        <button type="button" class="console-link console-v2-link" id="console-v2">
+          <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-layers"></use></svg>
+          <span>Classic dashboard (V2)</span>
+        </button>
+      </div>
+    </aside>
+
+    <section class="console-main" aria-label="Grid HP">
+      <header class="console-toolbar">
+        <button id="console-menu" class="console-menu-btn" type="button"
+                aria-label="Buka panel samping">
+          <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-apps"></use></svg>
+        </button>
+        <div class="console-tools" role="toolbar" aria-label="Aksi cepat">
+          <button type="button" class="console-tool" data-console-key="home" title="Kirim Home ke HP terpilih">
+            <svg aria-hidden="true" focusable="false"><use href="#icon-home"></use></svg>
+            <span>Home</span>
+          </button>
+          <button type="button" class="console-tool" data-console-key="back" title="Kirim Back ke HP terpilih">
+            <svg aria-hidden="true" focusable="false"><use href="#icon-arrow-left"></use></svg>
+            <span>Back</span>
+          </button>
+          <button type="button" class="console-tool" data-console-key="enter" title="Kirim Enter ke HP terpilih">
+            <svg aria-hidden="true" focusable="false"><use href="#icon-corner-down-left"></use></svg>
+            <span>Enter</span>
+          </button>
+          <button type="button" class="console-tool" data-console-action="text" title="Kirim teks ke HP terpilih">
+            <svg aria-hidden="true" focusable="false"><use href="#icon-keyboard"></use></svg>
+            <span>Text</span>
+          </button>
+          <button type="button" class="console-tool" data-console-action="snapshot" title="Simpan screenshot HP terpilih">
+            <svg aria-hidden="true" focusable="false"><use href="#icon-camera"></use></svg>
+            <span>Screenshot</span>
+          </button>
+          <button type="button" class="console-tool" data-console-action="mute" title="Mute / unmute suara HP terpilih">
+            <svg aria-hidden="true" focusable="false"><use href="#icon-volume"></use></svg>
+            <span>Mute</span>
+          </button>
+          <button type="button" class="console-tool" data-console-action="close-apps" title="Tutup aplikasi platform di HP terpilih">
+            <svg aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
+            <span>Close apps</span>
+          </button>
+          <span class="console-tools-sep" aria-hidden="true"></span>
+          <button type="button" class="console-tool" data-console-action="connect" title="Connect HP terpilih">
+            <svg aria-hidden="true" focusable="false"><use href="#icon-plug"></use></svg>
+            <span>Connect</span>
+          </button>
+          <button type="button" class="console-tool" data-console-action="disconnect" title="Disconnect semua HP">
+            <svg aria-hidden="true" focusable="false"><use href="#icon-power"></use></svg>
+            <span>Off</span>
+          </button>
+        </div>
+        <label class="console-search" for="console-search">
+          <svg aria-hidden="true" focusable="false"><use href="#icon-search"></use></svg>
+          <input id="console-search" type="search" placeholder="Find device…"
+                 autocomplete="off" spellcheck="false">
+        </label>
+      </header>
+
+      <div class="console-selection">
+        <strong id="console-selected">0 selected</strong>
+        <button type="button" id="console-select-online" class="console-sel-btn">Select all online</button>
+        <button type="button" id="console-invert" class="console-sel-btn">Invert</button>
+        <button type="button" id="console-clear" class="console-sel-btn">Clear</button>
+        <span id="console-selection-hint" class="console-selection-hint">
+          Tanpa pilihan, aksi berlaku ke semua HP online.
+        </span>
+        <label class="console-tile-size" for="console-tile-size">
+          <span>Tile size</span>
+          <input id="console-tile-size" type="range" min="110" max="300" step="6" value="120">
+        </label>
+      </div>
+
+      <div class="console-grid-wrap">
+        <div id="console-grid" class="console-grid" role="list"></div>
+        <p id="console-empty" class="console-empty" hidden>
+          Tidak ada HP yang cocok dengan filter/pencarian.
+        </p>
+      </div>
+    </section>
+  </div>
+
+  <div id="console-live" class="console-live" hidden role="dialog" aria-modal="true"
+       aria-labelledby="console-live-title">
+    <button type="button" class="console-live-backdrop" data-console-live-close
+            aria-label="Tutup tampilan HP"></button>
+    <div class="console-live-card">
+      <header class="console-live-head">
+        <div class="console-live-ident">
+          <strong id="console-live-title">—</strong>
+          <small id="console-live-sub">—</small>
+        </div>
+        <span id="console-live-status" class="pill pill-muted">—</span>
+        <button type="button" class="btn btn-ghost btn-icon-only" data-console-live-close
+                aria-label="Tutup tampilan HP">
+          <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
+        </button>
+      </header>
+      <div class="console-live-body">
+        <div class="console-live-frame" id="console-live-frame">
+          <img id="console-live-img" alt="Live screen" hidden>
+          <div id="console-live-empty" class="console-live-empty">Menghubungkan…</div>
+        </div>
+        <aside class="console-live-side">
+          <div class="console-live-keys">
+            <button type="button" class="btn btn-ghost btn-small" id="console-live-back">
+              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-arrow-left"></use></svg>
+              <span>Back</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-small" id="console-live-home">
+              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-home"></use></svg>
+              <span>Home</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-small" id="console-live-enter">
+              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-corner-down-left"></use></svg>
+              <span>Enter</span>
+            </button>
+          </div>
+          <label class="console-live-label" for="console-live-text">Kirim teks</label>
+          <div class="console-live-text">
+            <input id="console-live-text" type="text" placeholder="Ketik teks ke HP…"
+                   autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn-small btn-primary" id="console-live-send">
+              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-send"></use></svg>
+              <span>Kirim</span>
+            </button>
+          </div>
+          <div class="console-live-actions">
+            <button type="button" class="btn btn-ghost btn-small" id="console-live-mute">
+              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-volume"></use></svg>
+              <span>Mute</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-small" id="console-live-closeapps">
+              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
+              <span>Close apps</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-small" id="console-live-snapshot">
+              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-camera"></use></svg>
+              <span>Snapshot</span>
+            </button>
+          </div>
+          <p class="console-tip">Klik layar = tap · geser = swipe.</p>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <div id="console-text-modal" class="console-modal" hidden role="dialog" aria-modal="true"
+       aria-labelledby="console-text-title">
+    <button type="button" class="console-modal-backdrop" data-console-text-close
+            aria-label="Tutup"></button>
+    <div class="console-modal-card">
+      <header class="console-modal-head">
+        <strong id="console-text-title">Kirim teks</strong>
+        <button type="button" class="btn btn-ghost btn-icon-only" data-console-text-close
+                aria-label="Tutup">
+          <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
+        </button>
+      </header>
+      <label class="console-live-label" for="console-text-input">Teks</label>
+      <textarea id="console-text-input" rows="4" placeholder="Teks yang diketik ke HP terpilih…"></textarea>
+      <p id="console-text-hint" class="console-tip">—</p>
+      <button type="button" class="btn btn-primary btn-block" id="console-text-send">
+        <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-send"></use></svg>
+        <span>Kirim</span>
+      </button>
+    </div>
+  </div>
+
+  <div id="console-help-modal" class="console-modal" hidden role="dialog" aria-modal="true"
+       aria-labelledby="console-help-title">
+    <button type="button" class="console-modal-backdrop" data-console-help-close
+            aria-label="Tutup"></button>
+    <div class="console-modal-card console-help-card">
+      <header class="console-modal-head">
+        <strong id="console-help-title">Help &amp; shortcuts</strong>
+        <button type="button" class="btn btn-ghost btn-icon-only" data-console-help-close
+                aria-label="Tutup">
+          <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
+        </button>
+      </header>
+      <ul class="console-help-list">
+        <li>Klik layar HP untuk membuka tampilan besar (tap, swipe, ketik).</li>
+        <li>Klik kotak centang di pojok tile untuk memilih HP.</li>
+        <li>Tanpa pilihan, tombol toolbar berlaku ke semua HP online.</li>
+        <li><b>Select all online</b> / <b>Invert</b> / <b>Clear</b> mengatur pilihan.</li>
+        <li>Filter <b>Online</b>, <b>Offline</b>, <b>Muted</b>, nomor HP, atau kolom pencarian.</li>
+        <li>Matikan <b>Live preview</b> atau aktifkan <b>Low bandwidth</b> bila HP banyak.</li>
+        <li><b>Esc</b> menutup tampilan besar; <b>V2</b> kembali ke dashboard klasik.</li>
+      </ul>
+    </div>
+  </div>
+
   <footer class="footer">
     <div class="footer-group">
       <span class="footer-item">

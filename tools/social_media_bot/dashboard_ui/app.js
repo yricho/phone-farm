@@ -80,6 +80,23 @@
     notifiedJobs: new Set(),
     jobsInitialized: false,
     latency: null,
+    // Console V3 (grid view). V2 stays the default; both share /api/status.
+    view:
+      document.documentElement.dataset.view === "v3" ? "v3" : "v2",
+    consoleSelected: new Set(),
+    consoleFilter: "all",
+    consoleFocusUdid: null,
+    consoleSearch: "",
+    consoleTileSize: 120,
+    consolePreview: true,
+    consoleLowband: false,
+    consoleTiles: new Map(),
+    consoleSlotsSignature: "",
+    consoleObserver: null,
+    consolePreviewActive: new Set(),
+    consolePreviewQueue: [],
+    consoleFocus: null,
+    consoleTextTargets: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -195,11 +212,72 @@
     footerScreen: $("footer-screen"),
     screenSnapshot: $("screen-snapshot"),
     deviceAddCard: $("device-add-card"),
+    btnConsole: $("btn-console"),
+    consoleRoot: $("console"),
+    consoleSummary: $("console-summary"),
+    consoleOnlineDot: $("console-online-dot"),
+    consoleCountAll: $("console-count-all"),
+    consoleCountOnline: $("console-count-online"),
+    consoleCountOffline: $("console-count-offline"),
+    consoleCountMuted: $("console-count-muted"),
+    consoleSlots: $("console-slots"),
+    consoleGrid: $("console-grid"),
+    consoleGridWrap: document.querySelector(".console-grid-wrap"),
+    consoleEmpty: $("console-empty"),
+    consoleSelected: $("console-selected"),
+    consoleSelectionHint: $("console-selection-hint"),
+    consoleSelectOnline: $("console-select-online"),
+    consoleInvert: $("console-invert"),
+    consoleClear: $("console-clear"),
+    consoleSearchInput: $("console-search"),
+    consoleTileSizeInput: $("console-tile-size"),
+    consolePreview: $("console-preview"),
+    consoleLowband: $("console-lowband"),
+    consoleMenu: $("console-menu"),
+    consoleSideBackdrop: $("console-side-backdrop"),
+    consoleSetup: $("console-setup"),
+    consoleTheme: $("console-theme"),
+    consoleThemeLabel: $("console-theme-label"),
+    consoleHelp: $("console-help"),
+    consoleV2: $("console-v2"),
+    consoleLive: $("console-live"),
+    consoleLiveTitle: $("console-live-title"),
+    consoleLiveSub: $("console-live-sub"),
+    consoleLiveStatus: $("console-live-status"),
+    consoleLiveImg: $("console-live-img"),
+    consoleLiveEmpty: $("console-live-empty"),
+    consoleLiveFrame: $("console-live-frame"),
+    consoleLiveBack: $("console-live-back"),
+    consoleLiveHome: $("console-live-home"),
+    consoleLiveEnter: $("console-live-enter"),
+    consoleLiveText: $("console-live-text"),
+    consoleLiveSend: $("console-live-send"),
+    consoleLiveMute: $("console-live-mute"),
+    consoleLiveCloseApps: $("console-live-closeapps"),
+    consoleLiveSnapshot: $("console-live-snapshot"),
+    consoleTextModal: $("console-text-modal"),
+    consoleTextInput: $("console-text-input"),
+    consoleTextHint: $("console-text-hint"),
+    consoleTextSend: $("console-text-send"),
+    consoleHelpModal: $("console-help-modal"),
   };
 
   const THEME_KEY = "gads.theme";
   const THEME_MEDIA = window.matchMedia("(prefers-color-scheme: light)");
   const THEME_COLORS = { dark: "#070a0d", light: "#eef2f7" };
+
+  const VIEW_KEY = "gads.view";
+  const CONSOLE_PREVIEW_KEY = "gads.console.preview";
+  const CONSOLE_LOWBAND_KEY = "gads.console.lowband";
+  const CONSOLE_TILE_KEY = "gads.console.tileSize";
+  const CONSOLE_TILE_MIN = 110;
+  const CONSOLE_TILE_MAX = 300;
+  //: One capture loop per device is shared by the tiles and the live modal.
+  //: Streaming every tile at once would hammer 40 Appium sessions, so only the
+  //: visible ones (up to this limit) get a preview.
+  const CONSOLE_PREVIEW_LIMIT = 24;
+  const CONSOLE_PREVIEW_INTERVAL = 4;
+  const CONSOLE_LOWBAND_INTERVAL = 10;
 
   function savedTheme() {
     try {
@@ -320,6 +398,1004 @@
     els.offline.hidden = online;
   }
 
+  // ----------------------------------------------------------------------
+  // Console view V3: compact grid of all phones, kept next to the classic V2
+  // view. Both views share /api/status and the same action endpoints.
+  // ----------------------------------------------------------------------
+  function storedFlag(key, fallback) {
+    try {
+      const value = localStorage.getItem(key);
+      if (value === "true") return true;
+      if (value === "false") return false;
+    } catch (error) {
+      /* localStorage can be unavailable in private mode */
+    }
+    return fallback;
+  }
+
+  function storedNumber(key, fallback) {
+    try {
+      const value = Number(localStorage.getItem(key));
+      if (Number.isFinite(value) && value > 0) return value;
+    } catch (error) {
+      /* use the default */
+    }
+    return fallback;
+  }
+
+  function clampConsoleTile(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return 120;
+    return Math.min(
+      CONSOLE_TILE_MAX,
+      Math.max(CONSOLE_TILE_MIN, Math.round(number)),
+    );
+  }
+
+  function setView(view, persist = true) {
+    const normalized = view === "v3" ? "v3" : "v2";
+    state.view = normalized;
+    document.documentElement.dataset.view = normalized;
+    if (persist) {
+      try {
+        localStorage.setItem(VIEW_KEY, normalized);
+      } catch (error) {
+        /* localStorage can be unavailable in private mode */
+      }
+    }
+    if (els.consoleRoot) els.consoleRoot.hidden = normalized !== "v3";
+    if (normalized === "v3") {
+      syncConsoleThemeLabel();
+      renderConsole();
+      if (!state.status) refreshStatus();
+    } else {
+      stopAllConsolePreviews();
+      closeConsoleLive();
+      closeConsoleText();
+      closeConsoleHelp();
+      setConsoleSide(false);
+    }
+  }
+
+  function syncConsoleThemeLabel() {
+    if (!els.consoleThemeLabel) return;
+    els.consoleThemeLabel.textContent =
+      document.documentElement.dataset.theme === "light"
+        ? "Dark mode"
+        : "Light mode";
+  }
+
+  function setConsoleSide(open) {
+    if (!els.consoleRoot) return;
+    els.consoleRoot.classList.toggle("is-side-open", Boolean(open));
+    if (els.consoleSideBackdrop) els.consoleSideBackdrop.hidden = !open;
+  }
+
+  function consoleDevices() {
+    return state.status && Array.isArray(state.status.devices)
+      ? state.status.devices
+      : [];
+  }
+
+  function consoleSelectedDevices() {
+    const selected = [];
+    for (const device of consoleDevices()) {
+      if (state.consoleSelected.has(device.udid)) selected.push(device);
+    }
+    return selected;
+  }
+
+  function consoleVisibleDevices() {
+    const query = state.consoleSearch.trim().toLowerCase();
+    return consoleDevices().filter((device) => {
+      if (state.consoleFilter === "online" && !device.connected) return false;
+      if (state.consoleFilter === "offline" && device.connected) return false;
+      if (state.consoleFilter === "muted" && !device.muted) return false;
+      if (
+        state.consoleFilter === "slot" &&
+        device.udid !== state.consoleFocusUdid
+      ) {
+        return false;
+      }
+      if (!query) return true;
+      return `${device.slot} ${device.udid} ${device.appium_port}`
+        .toLowerCase()
+        .includes(query);
+    });
+  }
+
+  /** Devices a toolbar action applies to: selection, else every online phone. */
+  function consoleActionDevices({ onlineOnly = true } = {}) {
+    const selected = consoleSelectedDevices();
+    const pool = selected.length ? selected : consoleDevices();
+    return onlineOnly ? pool.filter((device) => device.connected) : pool;
+  }
+
+  function setConsoleFilter(filter, udid) {
+    if (filter === "slot" && state.consoleFilter === "slot" &&
+        state.consoleFocusUdid === udid) {
+      filter = "all";
+      udid = null;
+    }
+    state.consoleFilter = filter;
+    state.consoleFocusUdid = filter === "slot" ? udid : null;
+    setConsoleSide(false);
+    renderConsole();
+  }
+
+  function syncConsoleFilterButtons() {
+    for (const button of document.querySelectorAll("[data-console-filter]")) {
+      const filter = button.dataset.consoleFilter;
+      button.classList.toggle(
+        "is-active",
+        filter === state.consoleFilter && filter !== "slot",
+      );
+    }
+    for (const chip of els.consoleSlots.querySelectorAll(".console-slot")) {
+      const active =
+        state.consoleFilter === "slot" &&
+        chip.dataset.udid === state.consoleFocusUdid;
+      chip.classList.toggle("is-active", active);
+      chip.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  function buildConsoleSlots(devices) {
+    const signature = devices
+      .map((device) => `${device.udid}:${device.slot}`)
+      .join("|");
+    if (signature === state.consoleSlotsSignature) return;
+    state.consoleSlotsSignature = signature;
+    const fragment = document.createDocumentFragment();
+    devices.forEach((device, index) => {
+      const chip = element(
+        "button",
+        "console-slot",
+        String(index + 1).padStart(2, "0"),
+      );
+      chip.type = "button";
+      chip.dataset.udid = device.udid;
+      chip.title = `${device.slot} · ${device.udid}`;
+      chip.addEventListener("click", () =>
+        setConsoleFilter("slot", device.udid),
+      );
+      fragment.append(chip);
+    });
+    els.consoleSlots.replaceChildren(fragment);
+  }
+
+  function updateConsoleSelectionUI() {
+    const count = state.consoleSelected.size;
+    if (els.consoleSelected) {
+      els.consoleSelected.textContent = `${count} selected`;
+    }
+    if (els.consoleSelectionHint) {
+      els.consoleSelectionHint.textContent = count
+        ? "Aksi toolbar berlaku ke HP terpilih."
+        : "Tanpa pilihan, aksi berlaku ke semua HP online.";
+    }
+    for (const [udid, tile] of state.consoleTiles) {
+      const selected = state.consoleSelected.has(udid);
+      tile.root.classList.toggle("is-selected", selected);
+      tile.check.setAttribute("aria-pressed", String(selected));
+    }
+  }
+
+  function toggleConsoleSelected(udid) {
+    if (state.consoleSelected.has(udid)) {
+      state.consoleSelected.delete(udid);
+    } else {
+      state.consoleSelected.add(udid);
+    }
+    updateConsoleSelectionUI();
+  }
+
+  function selectAllOnline() {
+    for (const device of consoleDevices()) {
+      if (device.connected) state.consoleSelected.add(device.udid);
+    }
+    updateConsoleSelectionUI();
+  }
+
+  function invertConsoleSelection() {
+    for (const device of consoleDevices()) {
+      if (state.consoleSelected.has(device.udid)) {
+        state.consoleSelected.delete(device.udid);
+      } else {
+        state.consoleSelected.add(device.udid);
+      }
+    }
+    updateConsoleSelectionUI();
+  }
+
+  function clearConsoleSelection() {
+    state.consoleSelected.clear();
+    updateConsoleSelectionUI();
+  }
+
+  function createConsoleTile(device, index) {
+    const root = element("article", "console-tile");
+    root.dataset.udid = device.udid;
+    root.setAttribute("role", "listitem");
+
+    const head = element("div", "console-tile-head");
+    const badge = element("span", "console-index");
+    const name = element("span", "console-name");
+    const signal = icon("wifi");
+    signal.classList.add("console-signal");
+    const check = element("button", "console-check");
+    check.type = "button";
+    check.append(icon("check"));
+    head.append(badge, name, signal, check);
+
+    const screen = element("div", "console-screen");
+    const img = element("img");
+    img.alt = "";
+    img.decoding = "async";
+    img.hidden = true;
+    const placeholder = element("div", "console-placeholder");
+    const big = element("span", "console-slot-big");
+    const label = element("span", "console-placeholder-label", "STANDBY");
+    placeholder.append(big, label);
+    const bar = element("span", "console-screen-bar");
+    const dot = element("span", "console-screen-dot");
+    const barText = element("span", "", "STANDBY");
+    bar.append(dot, barText);
+    screen.append(img, placeholder, bar);
+    root.append(head, screen);
+    els.consoleGrid.append(root);
+
+    const tile = {
+      root,
+      screen,
+      badge,
+      name,
+      check,
+      img,
+      placeholder,
+      big,
+      label,
+      barText,
+      device,
+      index,
+      inView: false,
+      previewing: false,
+      queued: false,
+      previewFailedAt: 0,
+      previewTimer: null,
+      previewAbort: null,
+      previewObjectUrl: null,
+    };
+
+    check.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleConsoleSelected(tile.device.udid);
+    });
+    screen.addEventListener("click", () => openConsoleLive(tile.device.udid));
+    img.addEventListener("load", () => {
+      if (!state.consoleTiles.has(tile.device.udid)) return;
+      if (!tile.previewing || !tile.device || !tile.device.connected) return;
+      img.hidden = false;
+      placeholder.hidden = true;
+      tile.previewFailedAt = 0;
+      tile.barText.textContent = "LIVE";
+    });
+    img.addEventListener("error", () => {
+      if (!tile.previewing || !img.getAttribute("src")) return;
+      tile.previewFailedAt = Date.now();
+      releaseConsolePreview(tile);
+      tile.placeholder.hidden = false;
+      tile.label.textContent = "PREVIEW GAGAL";
+      tile.barText.textContent = "ERROR";
+    });
+
+    if (state.consoleObserver) state.consoleObserver.observe(root);
+    return tile;
+  }
+
+  function updateConsoleTile(tile, device, index) {
+    tile.device = device;
+    tile.index = index;
+    const number = String(index + 1).padStart(2, "0");
+    tile.root.style.order = String(index);
+    tile.root.dataset.udid = device.udid;
+    tile.badge.textContent = number;
+    tile.big.textContent = number;
+    tile.name.textContent = device.slot;
+    tile.root.title =
+      `${device.slot} · ${device.udid} · port ${device.appium_port}`;
+    tile.root.classList.toggle("is-online", Boolean(device.connected));
+    tile.root.classList.toggle("is-offline", !device.connected);
+    tile.root.classList.toggle(
+      "is-selected",
+      state.consoleSelected.has(device.udid),
+    );
+    tile.check.setAttribute(
+      "aria-pressed",
+      String(state.consoleSelected.has(device.udid)),
+    );
+    tile.check.setAttribute("aria-label", `Pilih ${device.slot}`);
+    tile.check.title = `Pilih ${device.slot}`;
+
+    if (!device.connected) {
+      if (tile.previewing) releaseConsolePreview(tile);
+      tile.img.hidden = true;
+      tile.placeholder.hidden = false;
+      tile.label.textContent = "OFFLINE";
+      tile.barText.textContent = "OFFLINE";
+      return;
+    }
+
+    if (!tile.previewing) {
+      tile.img.hidden = true;
+      tile.placeholder.hidden = false;
+      if (!state.consolePreview) {
+        tile.label.textContent = "PREVIEW OFF";
+      } else if (tile.queued) {
+        tile.label.textContent = "MENUNGGU PREVIEW";
+      } else {
+        tile.label.textContent = "STANDBY";
+      }
+      tile.barText.textContent = tile.queued ? "QUEUED" : "STANDBY";
+    }
+  }
+
+  function ensureConsoleTiles(devices, visible) {
+    const udids = new Set(devices.map((device) => device.udid));
+    for (const [udid, tile] of state.consoleTiles) {
+      if (udids.has(udid)) continue;
+      releaseConsolePreview(tile);
+      state.consoleTiles.delete(udid);
+      state.consolePreviewQueue = state.consolePreviewQueue.filter(
+        (queued) => queued !== tile,
+      );
+      tile.root.remove();
+    }
+    devices.forEach((device, index) => {
+      let tile = state.consoleTiles.get(device.udid);
+      if (!tile) {
+        tile = createConsoleTile(device, index);
+        state.consoleTiles.set(device.udid, tile);
+      }
+      const show = visible.has(device.udid);
+      tile.root.hidden = !show;
+      if (!show) releaseConsolePreview(tile);
+      updateConsoleTile(tile, device, index);
+    });
+  }
+
+  function renderConsole() {
+    if (!els.consoleRoot) return;
+    const status = state.status;
+    if (!status) return;
+    const devices = consoleDevices();
+    const online = devices.filter((device) => device.connected).length;
+    const muted = devices.filter((device) => device.muted).length;
+
+    els.consoleSummary.textContent =
+      `${online}/${devices.length} online · ${status.rack.name}`;
+    els.consoleOnlineDot.className =
+      "dot " + (online ? "dot-on" : "dot-off");
+    els.consoleCountAll.textContent = String(devices.length);
+    els.consoleCountOnline.textContent = String(online);
+    els.consoleCountOffline.textContent = String(devices.length - online);
+    els.consoleCountMuted.textContent = String(muted);
+
+    const present = new Set(devices.map((device) => device.udid));
+    for (const udid of [...state.consoleSelected]) {
+      if (!present.has(udid)) state.consoleSelected.delete(udid);
+    }
+
+    buildConsoleSlots(devices);
+    syncConsoleFilterButtons();
+
+    const visibleDevices = consoleVisibleDevices();
+    const visible = new Set(visibleDevices.map((device) => device.udid));
+    ensureConsoleTiles(devices, visible);
+    els.consoleEmpty.hidden = visibleDevices.length > 0;
+    els.consoleEmpty.textContent = devices.length
+      ? "Tidak ada HP yang cocok dengan filter/pencarian."
+      : "Belum ada HP di rack. Buka Setup rack di V2 untuk menambah.";
+    updateConsoleSelectionUI();
+    syncConsoleThemeLabel();
+    // Tiles that became visible again may not get a new observer callback.
+    for (const udid of visible) {
+      const tile = state.consoleTiles.get(udid);
+      if (!tile || tile.previewing) continue;
+      if (tile.inView || !state.consoleObserver) requestConsolePreview(tile);
+    }
+  }
+
+  // --- Live previews ------------------------------------------------------
+  function consolePreviewInterval() {
+    return state.consoleLowband
+      ? CONSOLE_LOWBAND_INTERVAL
+      : CONSOLE_PREVIEW_INTERVAL;
+  }
+
+  function startConsolePreview(tile) {
+    if (!tile.device || !tile.device.connected) return;
+    tile.previewing = true;
+    tile.queued = false;
+    tile.previewFailedAt = 0;
+    state.consolePreviewActive.add(tile.device.udid);
+    tile.img.hidden = true;
+    tile.placeholder.hidden = false;
+    tile.label.textContent = "MENYIAPKAN…";
+    tile.barText.textContent = "STANDBY";
+    pollConsolePreview(tile);
+  }
+
+  async function pollConsolePreview(tile) {
+    if (!tile.previewing) return;
+    if (!tile.device || !tile.device.connected || tile.root.hidden) {
+      releaseConsolePreview(tile);
+      return;
+    }
+    // Thumbnails are fetched as one-shot JPEGs instead of one long-lived
+    // MJPEG stream per tile: browsers cap HTTP/1.1 connections per host, so
+    // dozens of parallel streams would queue forever.
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : null;
+    tile.previewAbort = controller;
+    const started = Date.now();
+    let nextDelay = consolePreviewInterval() * 1000;
+    try {
+      const response = await fetch(
+        `/api/devices/${encodeURIComponent(tile.device.udid)}/thumbnail`,
+        {
+          cache: "no-store",
+          signal: controller ? controller.signal : undefined,
+        },
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      if (!tile.previewing) return;
+      if (tile.previewObjectUrl) URL.revokeObjectURL(tile.previewObjectUrl);
+      tile.previewObjectUrl = URL.createObjectURL(blob);
+      tile.img.src = tile.previewObjectUrl;
+      tile.previewFailedAt = 0;
+    } catch (error) {
+      if (error && error.name === "AbortError") return;
+      tile.previewAbort = null;
+      tile.previewFailedAt = Date.now();
+      releaseConsolePreview(tile);
+      tile.placeholder.hidden = false;
+      tile.label.textContent = "PREVIEW GAGAL";
+      tile.barText.textContent = "ERROR";
+      return;
+    }
+    tile.previewAbort = null;
+    if (!tile.previewing) return;
+    const elapsed = Date.now() - started;
+    nextDelay = Math.max(1000, nextDelay - elapsed);
+    tile.previewTimer = setTimeout(() => pollConsolePreview(tile), nextDelay);
+  }
+
+  function releaseConsolePreview(tile) {
+    const wasActive = state.consolePreviewActive.delete(tile.device.udid);
+    tile.previewing = false;
+    tile.queued = false;
+    if (tile.previewTimer) {
+      clearTimeout(tile.previewTimer);
+      tile.previewTimer = null;
+    }
+    if (tile.previewAbort) {
+      try {
+        tile.previewAbort.abort();
+      } catch (error) {
+        /* ignore */
+      }
+      tile.previewAbort = null;
+    }
+    if (tile.previewObjectUrl) {
+      URL.revokeObjectURL(tile.previewObjectUrl);
+      tile.previewObjectUrl = null;
+    }
+    if (tile.img.getAttribute("src")) tile.img.removeAttribute("src");
+    tile.img.hidden = true;
+    tile.placeholder.hidden = false;
+    if (wasActive) pumpConsolePreviewQueue();
+  }
+
+  function requestConsolePreview(tile) {
+    if (!state.consolePreview) return;
+    if (!tile.device || !tile.device.connected) return;
+    if (tile.previewing || tile.root.hidden) return;
+    if (tile.previewFailedAt && Date.now() - tile.previewFailedAt < 30000) {
+      return;
+    }
+    if (state.consolePreviewActive.size >= CONSOLE_PREVIEW_LIMIT) {
+      if (!tile.queued) {
+        tile.queued = true;
+        state.consolePreviewQueue.push(tile);
+        tile.label.textContent = "MENUNGGU PREVIEW";
+        tile.barText.textContent = "QUEUED";
+      }
+      return;
+    }
+    startConsolePreview(tile);
+  }
+
+  function pumpConsolePreviewQueue() {
+    while (
+      state.consolePreviewActive.size < CONSOLE_PREVIEW_LIMIT &&
+      state.consolePreviewQueue.length
+    ) {
+      const tile = state.consolePreviewQueue.shift();
+      if (!tile || (tile.inView === false && state.consoleObserver)) continue;
+      if (tile.previewing) continue;
+      if (!state.consoleTiles.has(tile.device.udid)) continue;
+      if (!state.consolePreview || !tile.device || !tile.device.connected) {
+        continue;
+      }
+      if (tile.previewFailedAt && Date.now() - tile.previewFailedAt < 30000) {
+        continue;
+      }
+      startConsolePreview(tile);
+    }
+  }
+
+  function stopAllConsolePreviews() {
+    state.consolePreviewQueue = [];
+    for (const tile of state.consoleTiles.values()) {
+      releaseConsolePreview(tile);
+    }
+  }
+
+  function restartConsolePreviews() {
+    const active = [];
+    for (const tile of state.consoleTiles.values()) {
+      if (tile.previewing) active.push(tile);
+      else releaseConsolePreview(tile);
+    }
+    for (const tile of active) {
+      releaseConsolePreview(tile);
+      if (tile.inView || !state.consoleObserver) requestConsolePreview(tile);
+    }
+  }
+
+  function setupConsoleObserver() {
+    if (!window.IntersectionObserver || !els.consoleGridWrap) return;
+    state.consoleObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const tile = state.consoleTiles.get(entry.target.dataset.udid);
+          if (!tile) continue;
+          tile.inView = entry.isIntersecting;
+          if (entry.isIntersecting) requestConsolePreview(tile);
+          else releaseConsolePreview(tile);
+        }
+      },
+      { root: els.consoleGridWrap, rootMargin: "200px 0px" },
+    );
+    for (const tile of state.consoleTiles.values()) {
+      state.consoleObserver.observe(tile.root);
+    }
+  }
+
+  function applyConsoleTileSize(value, persist) {
+    const size = clampConsoleTile(value);
+    state.consoleTileSize = size;
+    if (els.consoleGrid) {
+      els.consoleGrid.style.setProperty("--console-tile-size", `${size}px`);
+    }
+    if (els.consoleTileSizeInput) {
+      els.consoleTileSizeInput.value = String(size);
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(CONSOLE_TILE_KEY, String(size));
+      } catch (error) {
+        /* localStorage can be unavailable in private mode */
+      }
+    }
+  }
+
+  // --- Toolbar actions ----------------------------------------------------
+  async function runForDevices(devices, worker, concurrency = 4) {
+    if (!devices.length) return { ok: 0, failed: 0 };
+    let cursor = 0;
+    let ok = 0;
+    let failed = 0;
+    const runner = async () => {
+      while (cursor < devices.length) {
+        const device = devices[cursor];
+        cursor += 1;
+        try {
+          await worker(device);
+          ok += 1;
+        } catch (error) {
+          failed += 1;
+          console.warn(`Console action failed for ${device.udid}:`, error);
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, devices.length) }, runner),
+    );
+    return { ok, failed };
+  }
+
+  async function withConsoleBusy(button, worker) {
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    button.classList.add("is-busy");
+    try {
+      await worker();
+    } finally {
+      button.disabled = false;
+      button.classList.remove("is-busy");
+    }
+  }
+
+  function consoleResultToast(label, result) {
+    const suffix = result.failed ? `, ${result.failed} gagal` : "";
+    toast(
+      `${label}: ${result.ok} HP${suffix}`,
+      result.failed ? "bad" : "ok",
+    );
+  }
+
+  async function consoleSendKey(key, button) {
+    const targets = consoleActionDevices();
+    if (!targets.length) {
+      toast("Tidak ada HP online.", "bad");
+      return;
+    }
+    await withConsoleBusy(button, async () => {
+      const result = await runForDevices(targets, (device) =>
+        postDeviceInput(device.udid, { type: "key", key }),
+      );
+      consoleResultToast(`Tombol ${key}`, result);
+    });
+  }
+
+  async function consoleSnapshot(button) {
+    const targets = consoleActionDevices();
+    if (!targets.length) {
+      toast("Tidak ada HP online.", "bad");
+      return;
+    }
+    const limited = targets.slice(0, 10);
+    if (limited.length < targets.length) {
+      toast(`Snapshot ${limited.length} HP pertama dari ${targets.length}.`, "warn");
+    }
+    await withConsoleBusy(button, async () => {
+      let ok = 0;
+      for (const device of limited) {
+        try {
+          await downloadSnapshot(device.udid, device.slot);
+          ok += 1;
+        } catch (error) {
+          console.warn("Snapshot failed:", device.udid, error);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      toast(`Snapshot: ${ok}/${limited.length} tersimpan.`, ok ? "ok" : "bad");
+    });
+  }
+
+  async function consoleMute(button) {
+    const targets = consoleActionDevices();
+    if (!targets.length) {
+      toast("Tidak ada HP online.", "bad");
+      return;
+    }
+    const next = !targets.every((device) => device.muted);
+    await withConsoleBusy(button, async () => {
+      const result = await runForDevices(targets, async (device) => {
+        const response = await api(
+          `/api/devices/${encodeURIComponent(device.udid)}/audio`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ muted: next }),
+          },
+        );
+        device.muted = Boolean(response.muted);
+      });
+      consoleResultToast(next ? "Mute" : "Unmute", result);
+      renderConsole();
+    });
+  }
+
+  async function consoleCloseApps(button) {
+    const selected = consoleSelectedDevices().filter(
+      (device) => device.connected,
+    );
+    if (!selected.length) {
+      await closeApps("all");
+      return;
+    }
+    await withConsoleBusy(button, async () => {
+      const result = await runForDevices(selected, async (device) => {
+        await api("/api/apps/close", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target: device.udid }),
+        });
+      });
+      consoleResultToast("Close apps", result);
+      await refreshStatus();
+    });
+  }
+
+  async function consoleConnect(button) {
+    const udids = state.consoleSelected.size
+      ? [...state.consoleSelected]
+      : null;
+    await withConsoleBusy(button, async () => {
+      try {
+        const job = await api("/api/connect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ udids }),
+        });
+        toast(`Job ${job.id}: ${job.label}`, "ok");
+        await refreshStatus();
+      } catch (error) {
+        toast(`Connect gagal: ${error.message}`, "bad");
+      }
+    });
+  }
+
+  async function consoleDisconnect(button) {
+    if (!window.confirm("Disconnect semua HP dari Appium?")) return;
+    await withConsoleBusy(button, async () => {
+      try {
+        const job = await api("/api/disconnect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        toast(`Job ${job.id}: ${job.label}`, "ok");
+        await refreshStatus();
+      } catch (error) {
+        toast(`Disconnect gagal: ${error.message}`, "bad");
+      }
+    });
+  }
+
+  async function consoleRunAction(action, button) {
+    if (action === "text") {
+      openConsoleText();
+      return;
+    }
+    if (action === "snapshot") await consoleSnapshot(button);
+    else if (action === "mute") await consoleMute(button);
+    else if (action === "close-apps") await consoleCloseApps(button);
+    else if (action === "connect") await consoleConnect(button);
+    else if (action === "disconnect") await consoleDisconnect(button);
+  }
+
+  function openConsoleSetup() {
+    setView("v2");
+    const toggle = $("accordion-setup");
+    if (toggle && toggle.getAttribute("aria-expanded") !== "true") {
+      toggle.click();
+    }
+    scanSetup();
+  }
+
+  // --- Text and help modals ----------------------------------------------
+  function openConsoleText() {
+    const targets = consoleActionDevices().filter(
+      (device) => device.connected,
+    );
+    if (!targets.length) {
+      toast("Tidak ada HP online.", "bad");
+      return;
+    }
+    state.consoleTextTargets = targets;
+    els.consoleTextInput.value = "";
+    els.consoleTextHint.textContent =
+      `Akan dikirim ke ${targets.length} HP` +
+      (state.consoleSelected.size ? " terpilih." : " online.");
+    els.consoleTextModal.hidden = false;
+    setTimeout(() => els.consoleTextInput.focus(), 20);
+  }
+
+  function closeConsoleText() {
+    if (!els.consoleTextModal) return;
+    els.consoleTextModal.hidden = true;
+    state.consoleTextTargets = [];
+  }
+
+  async function sendConsoleText() {
+    const text = els.consoleTextInput.value;
+    if (!text) {
+      els.consoleTextHint.textContent = "Teks masih kosong.";
+      return;
+    }
+    const targets = state.consoleTextTargets.length
+      ? state.consoleTextTargets
+      : consoleActionDevices();
+    if (!targets.length) {
+      toast("Tidak ada HP online.", "bad");
+      return;
+    }
+    els.consoleTextSend.disabled = true;
+    try {
+      const result = await runForDevices(targets, (device) =>
+        postDeviceInput(device.udid, { type: "text", text }),
+      );
+      consoleResultToast("Teks", result);
+      closeConsoleText();
+    } finally {
+      els.consoleTextSend.disabled = false;
+    }
+  }
+
+  function openConsoleHelp() {
+    els.consoleHelpModal.hidden = false;
+  }
+
+  function closeConsoleHelp() {
+    if (els.consoleHelpModal) els.consoleHelpModal.hidden = true;
+  }
+
+  // --- Live screen modal --------------------------------------------------
+  function setConsoleLiveStatus(text, tone) {
+    els.consoleLiveStatus.textContent = text;
+    els.consoleLiveStatus.className = `pill pill-${tone || "muted"}`;
+  }
+
+  function renderConsoleLiveMute(device) {
+    const muted = Boolean(device && device.muted);
+    els.consoleLiveMute.classList.toggle("is-active", muted);
+    setButtonLabel(els.consoleLiveMute, muted ? "Unmute" : "Mute");
+    const use = els.consoleLiveMute.querySelector("use");
+    if (use) {
+      use.setAttribute(
+        "href",
+        muted ? "#icon-volume-off" : "#icon-volume",
+      );
+    }
+  }
+
+  function openConsoleLive(udid) {
+    const device = currentDevice(udid);
+    if (!device || !els.consoleLive) return;
+    state.consoleFocus = udid;
+    els.consoleLiveTitle.textContent = device.slot;
+    els.consoleLiveSub.textContent =
+      `${device.udid} · port ${device.appium_port}`;
+    els.consoleLive.hidden = false;
+    els.consoleLiveImg.hidden = true;
+    els.consoleLiveEmpty.hidden = false;
+    els.consoleLiveEmpty.textContent = device.connected
+      ? "Menghubungkan…"
+      : "Device offline.";
+    setConsoleLiveStatus(
+      device.connected ? "Menunggu" : "Offline",
+      device.connected ? "muted" : "bad",
+    );
+    els.consoleLiveText.value = "";
+    renderConsoleLiveMute(device);
+    els.consoleLiveCloseApps.disabled = !device.connected;
+    els.consoleLiveSnapshot.disabled = !device.connected;
+    els.consoleLiveMute.disabled = !device.connected;
+    els.consoleLiveText.disabled = !device.connected;
+    els.consoleLiveSend.disabled = !device.connected;
+    if (device.connected) {
+      els.consoleLiveImg.src =
+        `/api/devices/${encodeURIComponent(udid)}/stream?interval=1`;
+    } else {
+      els.consoleLiveImg.removeAttribute("src");
+    }
+  }
+
+  function closeConsoleLive() {
+    if (!els.consoleLive || els.consoleLive.hidden) return;
+    els.consoleLive.hidden = true;
+    els.consoleLiveImg.removeAttribute("src");
+    els.consoleLiveImg.hidden = true;
+    state.consoleFocus = null;
+  }
+
+  function sendConsoleLiveText() {
+    const text = els.consoleLiveText.value;
+    if (!text || !state.consoleFocus) return;
+    els.consoleLiveText.value = "";
+    consoleLiveInput({ type: "text", text });
+  }
+
+  async function consoleLiveInput(payload) {
+    const udid = state.consoleFocus;
+    if (!udid) return;
+    try {
+      await postDeviceInput(udid, payload);
+    } catch (error) {
+      setConsoleLiveStatus("Gagal", "bad");
+      toast(`Input gagal: ${error.message}`, "bad");
+    }
+  }
+
+  async function toggleConsoleLiveMute() {
+    const udid = state.consoleFocus;
+    const device = currentDevice(udid);
+    if (!device || !device.connected) return;
+    const next = !device.muted;
+    try {
+      const response = await api(
+        `/api/devices/${encodeURIComponent(udid)}/audio`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ muted: next }),
+        },
+      );
+      device.muted = Boolean(response.muted);
+      renderConsoleLiveMute(device);
+    } catch (error) {
+      toast(`Gagal ubah suara: ${error.message}`, "bad");
+    }
+  }
+
+  let consolePointerStart = null;
+
+  function bindConsoleLivePointer() {
+    els.consoleLiveImg.addEventListener("pointerdown", (event) => {
+      if (!state.consoleFocus) return;
+      const point = screenPointFromEvent(event, els.consoleLiveImg);
+      if (!point) return;
+      event.preventDefault();
+      if (els.consoleLiveImg.setPointerCapture) {
+        try {
+          els.consoleLiveImg.setPointerCapture(event.pointerId);
+        } catch (error) {
+          /* ignore */
+        }
+      }
+      consolePointerStart = { point, time: performance.now() };
+    });
+    els.consoleLiveImg.addEventListener("pointerup", (event) => {
+      if (!consolePointerStart || !state.consoleFocus) return;
+      const start = consolePointerStart;
+      consolePointerStart = null;
+      const end = screenPointFromEvent(event, els.consoleLiveImg);
+      if (!end) return;
+      event.preventDefault();
+      showRipple(event.clientX, event.clientY, els.consoleLiveImg);
+      const distance = Math.hypot(
+        end.x - start.point.x,
+        end.y - start.point.y,
+      );
+      if (distance < 0.02) {
+        consoleLiveInput({ type: "tap", x: end.x, y: end.y });
+      } else {
+        const duration = Math.min(
+          1500,
+          Math.max(120, Math.round(performance.now() - start.time)),
+        );
+        consoleLiveInput({
+          type: "swipe",
+          from: start.point,
+          to: end,
+          duration,
+        });
+      }
+    });
+    els.consoleLiveImg.addEventListener("pointercancel", () => {
+      consolePointerStart = null;
+    });
+  }
+
+  function restoreConsolePreferences() {
+    state.consolePreview = storedFlag(CONSOLE_PREVIEW_KEY, true);
+    state.consoleLowband = storedFlag(CONSOLE_LOWBAND_KEY, false);
+    state.consoleTileSize = clampConsoleTile(
+      storedNumber(CONSOLE_TILE_KEY, 120),
+    );
+    if (els.consolePreview) els.consolePreview.checked = state.consolePreview;
+    if (els.consoleLowband) els.consoleLowband.checked = state.consoleLowband;
+    applyConsoleTileSize(state.consoleTileSize, false);
+    setupConsoleObserver();
+    setView(state.view, false);
+  }
+
   function render() {
     const status = state.status;
     if (!status) return;
@@ -377,6 +1453,7 @@
     renderCampaignPlatforms(status.platforms || []);
     renderJobs(status.jobs);
     updateLivePanel();
+    if (state.view === "v3") renderConsole();
   }
 
   function createLiveChip(device) {
@@ -1052,8 +2129,7 @@
     return state.status.devices.find((device) => device.udid === udid) || null;
   }
 
-  function screenPointFromEvent(event) {
-    const img = els.liveImg;
+  function screenPointFromEvent(event, img = els.liveImg) {
     const rect = img.getBoundingClientRect();
     const naturalWidth = img.naturalWidth || rect.width;
     const naturalHeight = img.naturalHeight || rect.height;
@@ -1076,8 +2152,9 @@
     return { x, y };
   }
 
-  function showRipple(clientX, clientY) {
-    const frame = els.liveImg.parentElement;
+  function showRipple(clientX, clientY, img = els.liveImg) {
+    const frame = img.parentElement;
+    if (!frame) return;
     const rect = frame.getBoundingClientRect();
     const ripple = element("span", "tap-ripple");
     ripple.style.left = `${clientX - rect.left}px`;
@@ -1086,18 +2163,19 @@
     setTimeout(() => ripple.remove(), 500);
   }
 
+  async function postDeviceInput(udid, payload) {
+    return api(`/api/devices/${encodeURIComponent(udid)}/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
   async function sendScreenInput(payload, label) {
     if (!state.liveUdid) return;
     els.screenInputStatus.textContent = `Mengirim ${label}…`;
     try {
-      const result = await api(
-        `/api/devices/${encodeURIComponent(state.liveUdid)}/input`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        },
-      );
+      const result = await postDeviceInput(state.liveUdid, payload);
       const coords =
         result.x !== undefined ? ` (${result.x}, ${result.y})` : "";
       els.screenInputStatus.textContent = `${label} terkirim${coords}`;
@@ -1371,25 +2449,29 @@
     els.screenInputStatus.textContent = "Klik = tap · drag = swipe";
   }
 
+  async function downloadSnapshot(udid, label) {
+    // The live stream is a downscaled JPEG; fetch a full-resolution PNG
+    // (adb for local devices, Appium otherwise).
+    const response = await fetch(
+      `/api/devices/${encodeURIComponent(udid)}/screenshot`,
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.download = `${label || udid}-${Date.now()}.png`;
+    link.href = url;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   async function saveScreenSnapshot() {
     const udid = state.liveUdid;
     if (!udid || els.liveImg.hidden) {
       toast("Live screen belum aktif.", "bad");
       return;
     }
-    // The live stream is a downscaled JPEG; fetch a full-resolution PNG
-    // (adb for local devices, Appium otherwise).
     try {
-      const response = await fetch(
-        `/api/devices/${encodeURIComponent(udid)}/screenshot`,
-      );
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.download = `${udid}-${Date.now()}.png`;
-      link.href = url;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      await downloadSnapshot(udid, udid);
       toast("Snapshot layar disimpan.", "ok");
     } catch (error) {
       toast(`Snapshot gagal: ${error.message}`, "bad");
@@ -1962,7 +3044,28 @@
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") stopLiveScreen();
+    if (event.key !== "Escape") return;
+    if (els.consoleLive && !els.consoleLive.hidden) {
+      closeConsoleLive();
+      return;
+    }
+    if (els.consoleTextModal && !els.consoleTextModal.hidden) {
+      closeConsoleText();
+      return;
+    }
+    if (els.consoleHelpModal && !els.consoleHelpModal.hidden) {
+      closeConsoleHelp();
+      return;
+    }
+    if (
+      els.consoleRoot &&
+      !els.consoleRoot.hidden &&
+      els.consoleRoot.classList.contains("is-side-open")
+    ) {
+      setConsoleSide(false);
+      return;
+    }
+    stopLiveScreen();
   });
 
   $("btn-connect").addEventListener("click", () =>
@@ -1972,6 +3075,203 @@
     submitJob("/api/disconnect", {}, $("btn-disconnect")),
   );
   $("btn-refresh").addEventListener("click", tick);
+
+  // View switch + console wiring
+  if (els.btnConsole) {
+    els.btnConsole.addEventListener("click", () => setView("v3"));
+  }
+  if (els.consoleV2) {
+    els.consoleV2.addEventListener("click", () => setView("v2"));
+  }
+  if (els.consoleMenu) {
+    els.consoleMenu.addEventListener("click", () => setConsoleSide(true));
+  }
+  if (els.consoleSideBackdrop) {
+    els.consoleSideBackdrop.addEventListener("click", () =>
+      setConsoleSide(false),
+    );
+  }
+  if (els.consoleTheme) {
+    els.consoleTheme.addEventListener("click", () => {
+      toggleTheme();
+      syncConsoleThemeLabel();
+    });
+  }
+  if (els.consoleSetup) {
+    els.consoleSetup.addEventListener("click", openConsoleSetup);
+  }
+  if (els.consoleHelp) {
+    els.consoleHelp.addEventListener("click", openConsoleHelp);
+  }
+  for (const button of document.querySelectorAll("[data-console-filter]")) {
+    button.addEventListener("click", () =>
+      setConsoleFilter(button.dataset.consoleFilter),
+    );
+  }
+  for (const button of document.querySelectorAll("[data-console-key]")) {
+    button.addEventListener("click", () =>
+      consoleSendKey(button.dataset.consoleKey, button),
+    );
+  }
+  for (const button of document.querySelectorAll("[data-console-action]")) {
+    button.addEventListener("click", () =>
+      consoleRunAction(button.dataset.consoleAction, button),
+    );
+  }
+  for (const button of document.querySelectorAll("[data-console-cmd]")) {
+    button.addEventListener("click", () => {
+      if (button.dataset.consoleCmd === "connect") consoleConnect(button);
+      else if (button.dataset.consoleCmd === "disconnect") {
+        consoleDisconnect(button);
+      }
+    });
+  }
+  if (els.consoleSearchInput) {
+    els.consoleSearchInput.addEventListener("input", () => {
+      state.consoleSearch = els.consoleSearchInput.value;
+      renderConsole();
+    });
+    els.consoleSearchInput.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        els.consoleSearchInput.value = "";
+        state.consoleSearch = "";
+        renderConsole();
+      }
+    });
+  }
+  if (els.consoleSelectOnline) {
+    els.consoleSelectOnline.addEventListener("click", selectAllOnline);
+  }
+  if (els.consoleInvert) {
+    els.consoleInvert.addEventListener("click", invertConsoleSelection);
+  }
+  if (els.consoleClear) {
+    els.consoleClear.addEventListener("click", clearConsoleSelection);
+  }
+  if (els.consoleTileSizeInput) {
+    els.consoleTileSizeInput.addEventListener("input", () =>
+      applyConsoleTileSize(els.consoleTileSizeInput.value, true),
+    );
+  }
+  if (els.consolePreview) {
+    els.consolePreview.addEventListener("change", () => {
+      state.consolePreview = els.consolePreview.checked;
+      try {
+        localStorage.setItem(
+          CONSOLE_PREVIEW_KEY,
+          String(state.consolePreview),
+        );
+      } catch (error) {
+        /* localStorage can be unavailable in private mode */
+      }
+      if (state.consolePreview) {
+        for (const tile of state.consoleTiles.values()) {
+          if (tile.inView || !state.consoleObserver) requestConsolePreview(tile);
+        }
+      } else {
+        stopAllConsolePreviews();
+      }
+      renderConsole();
+    });
+  }
+  if (els.consoleLowband) {
+    els.consoleLowband.addEventListener("change", () => {
+      state.consoleLowband = els.consoleLowband.checked;
+      try {
+        localStorage.setItem(
+          CONSOLE_LOWBAND_KEY,
+          String(state.consoleLowband),
+        );
+      } catch (error) {
+        /* localStorage can be unavailable in private mode */
+      }
+      restartConsolePreviews();
+    });
+  }
+
+  // Live modal wiring
+  for (const button of document.querySelectorAll("[data-console-live-close]")) {
+    button.addEventListener("click", closeConsoleLive);
+  }
+  for (const button of document.querySelectorAll("[data-console-text-close]")) {
+    button.addEventListener("click", closeConsoleText);
+  }
+  for (const button of document.querySelectorAll("[data-console-help-close]")) {
+    button.addEventListener("click", closeConsoleHelp);
+  }
+  if (els.consoleLiveImg) {
+    els.consoleLiveImg.addEventListener("load", () => {
+      if (!state.consoleFocus) return;
+      els.consoleLiveImg.hidden = false;
+      els.consoleLiveEmpty.hidden = true;
+      setConsoleLiveStatus("Live", "ok");
+    });
+    els.consoleLiveImg.addEventListener("error", () => {
+      if (!state.consoleFocus) return;
+      els.consoleLiveImg.hidden = true;
+      els.consoleLiveEmpty.hidden = false;
+      els.consoleLiveEmpty.textContent = "Stream berhenti. Klik tile lagi.";
+      setConsoleLiveStatus("Terputus", "warn");
+    });
+    bindConsoleLivePointer();
+  }
+  if (els.consoleLiveBack) {
+    els.consoleLiveBack.addEventListener("click", () =>
+      consoleLiveInput({ type: "key", key: "back" }),
+    );
+  }
+  if (els.consoleLiveHome) {
+    els.consoleLiveHome.addEventListener("click", () =>
+      consoleLiveInput({ type: "key", key: "home" }),
+    );
+  }
+  if (els.consoleLiveEnter) {
+    els.consoleLiveEnter.addEventListener("click", () =>
+      consoleLiveInput({ type: "key", key: "enter" }),
+    );
+  }
+  if (els.consoleLiveSend) {
+    els.consoleLiveSend.addEventListener("click", sendConsoleLiveText);
+  }
+  if (els.consoleLiveText) {
+    els.consoleLiveText.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        sendConsoleLiveText();
+      }
+    });
+  }
+  if (els.consoleLiveMute) {
+    els.consoleLiveMute.addEventListener("click", toggleConsoleLiveMute);
+  }
+  if (els.consoleLiveCloseApps) {
+    els.consoleLiveCloseApps.addEventListener("click", () => {
+      if (state.consoleFocus) closeApps(state.consoleFocus);
+    });
+  }
+  if (els.consoleLiveSnapshot) {
+    els.consoleLiveSnapshot.addEventListener("click", async () => {
+      const device = currentDevice(state.consoleFocus);
+      if (!device) return;
+      try {
+        await downloadSnapshot(device.udid, device.slot);
+        toast("Snapshot layar disimpan.", "ok");
+      } catch (error) {
+        toast(`Snapshot gagal: ${error.message}`, "bad");
+      }
+    });
+  }
+  if (els.consoleTextSend) {
+    els.consoleTextSend.addEventListener("click", sendConsoleText);
+  }
+  if (els.consoleTextInput) {
+    els.consoleTextInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        sendConsoleText();
+      }
+    });
+  }
 
   if (els.themeButton) {
     els.themeButton.addEventListener("click", toggleTheme);
@@ -2003,6 +3303,7 @@
   renderActionFields();
   restoreTheme();
   restoreScreenSize();
+  restoreConsolePreferences();
   refreshAutomation();
   tick();
   setInterval(tick, 2000);
