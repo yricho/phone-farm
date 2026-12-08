@@ -422,6 +422,10 @@ def _submit_post_comment(
             if editor is None:
                 editor = _open_comment_prompt(driver, timeout, low, high, log)
     if editor is None:
+        # A few builds keep the placeholder itself focused and editable
+        # (custom Compose/React views); typing into it is the last chance.
+        editor = _find_displayed(driver, _comment_prompt_locators())
+    if editor is None:
         raise FacebookAutomationError(
             "the comment button/editor did not appear (is the post visible?)"
             + _visible_label_suffix(driver)
@@ -432,7 +436,7 @@ def _submit_post_comment(
     editor.send_keys(text)
     _pause(low, high, log, f"typing the {action}")
 
-    button_text = _submit_comment(driver, log)
+    button_text = _submit_comment(driver, editor, log)
     _pause(low, high, log, f"sending the {action}")
     return button_text
 
@@ -474,10 +478,7 @@ def _open_comment_prompt(
                 class_name = ""
             if "edittext" in class_name:
                 return active
-    # A few builds keep the placeholder itself focused and editable (custom
-    # Compose/React views); letting send_keys target it is the last chance
-    # before the caller falls back to the comment button.
-    return prompt
+    return None
 
 
 def comment_on_post(
@@ -1766,6 +1767,28 @@ def _active_editor(driver: Any, expected: Any = None) -> Any:
     return None
 
 
+def _tap_point(
+    driver: Any, x: int, y: int, logger: logging.Logger
+) -> bool:
+    """Tap an absolute window point; last resort for unlabelled bars."""
+
+    execute = getattr(driver, "execute_script", None)
+    if callable(execute):
+        try:
+            execute("mobile: clickGesture", {"x": x, "y": y})
+            return True
+        except Exception:
+            logger.debug("mobile: clickGesture failed", exc_info=True)
+    tap = getattr(driver, "tap", None)
+    if callable(tap):
+        try:
+            tap([(x, y)])
+            return True
+        except Exception:
+            logger.debug("driver.tap failed", exc_info=True)
+    return False
+
+
 def _tap_ratio(
     driver: Any, x_ratio: float, y_ratio: float, logger: logging.Logger
 ) -> bool:
@@ -1784,21 +1807,37 @@ def _tap_ratio(
         return False
     x = int(width * max(0.0, min(1.0, x_ratio)))
     y = int(height * max(0.0, min(1.0, y_ratio)))
-    execute = getattr(driver, "execute_script", None)
-    if callable(execute):
-        try:
-            execute("mobile: clickGesture", {"x": x, "y": y})
-            return True
-        except Exception:
-            logger.debug("mobile: clickGesture failed", exc_info=True)
-    tap = getattr(driver, "tap", None)
-    if callable(tap):
-        try:
-            tap([(x, y)])
-            return True
-        except Exception:
-            logger.debug("driver.tap failed", exc_info=True)
-    return False
+    return _tap_point(driver, x, y, logger)
+
+
+def _tap_send_icon(
+    driver: Any, editor: Any, logger: logging.Logger
+) -> bool:
+    """Tap the blue send icon at the right end of the composer input row."""
+
+    get_size = getattr(driver, "get_window_size", None)
+    if not callable(get_size):
+        return False
+    try:
+        size = get_size()
+        width = int(size.get("width", 0))
+        height = int(size.get("height", 0))
+        location = editor.location
+        element_size = editor.size
+        center_y = int(location["y"] + element_size["height"] / 2)
+        right = int(location["x"] + element_size["width"])
+    except Exception:
+        return False
+    if width <= 0 or height <= 0:
+        return False
+    if center_y <= 0 or element_size["width"] <= 0:
+        # Unknown geometry: never tap the top of the screen blindly.
+        return False
+    x = int(width * 0.93)
+    if x <= right:
+        # The input row is wider than usual; keep the tap just right of it.
+        x = min(width - 2, right + max(16, int(width * 0.03)))
+    return _tap_point(driver, x, max(0, min(height - 1, center_y)), logger)
 
 
 def _tap_element(driver: Any, element: Any, logger: logging.Logger) -> bool:
@@ -2096,11 +2135,19 @@ def _wait_for_post_button(
     )
 
 
-def _submit_comment(driver: Any, logger: logging.Logger) -> str:
+def _submit_comment(
+    driver: Any, editor: Any, logger: logging.Logger
+) -> str:
     button = _find_displayed(driver, _send_button_locators())
-    if button is not None:
-        button.click()
+    if button is not None and _tap_element(driver, button, logger):
         return _element_text(button)
+
+    # The full-screen comment composer uses a blue paper-plane icon at the
+    # right of the input row; some builds do not expose it with a Send label.
+    # Prefer it over the IME action because the keyboard's return key may only
+    # insert a newline instead of sending.
+    if _tap_send_icon(driver, editor, logger):
+        return "SEND_ICON"
 
     execute = getattr(driver, "execute_script", None)
     if callable(execute):
@@ -2679,14 +2726,23 @@ def _comment_editor_locators() -> List[Locator]:
 
 
 def _send_button_locators() -> List[Locator]:
-    return [
+    return _exact_label_locators(("Send", "Kirim")) + [
+        (
+            BY_ANDROID_UIAUTOMATOR,
+            'new UiSelector().descriptionContains("Send")',
+        ),
+        (
+            BY_ANDROID_UIAUTOMATOR,
+            'new UiSelector().descriptionContains("Kirim")',
+        ),
+        (
+            BY_ANDROID_UIAUTOMATOR,
+            'new UiSelector().resourceIdMatches(".*(send|kirim).*")',
+        ),
         (
             BY_XPATH,
-            '//*[@content-desc="Send" or @text="Send" '
-            'or @content-desc="Kirim" or @text="Kirim"]',
+            '//*[contains(@content-desc, "Send") or contains(@content-desc, "Kirim")]',
         ),
-        (BY_ACCESSIBILITY_ID, "Send"),
-        (BY_ACCESSIBILITY_ID, "Kirim"),
     ]
 
 

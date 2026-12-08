@@ -1473,8 +1473,12 @@ class CommentOnPostTests(unittest.TestCase):
         self.assertEqual(refs["send_button"].clicked, 1)
 
     def test_comment_falls_back_to_ime_send_action(self):
+        class NoWindowDriver(FakeDriver):
+            def get_window_size(self):
+                raise RuntimeError("no window size")
+
         elements, refs = build_comment_elements(with_send_button=False)
-        driver = FakeDriver(elements)
+        driver = NoWindowDriver(elements)
 
         result = comment_on_post(driver, self.URL, "Halo")
 
@@ -1486,7 +1490,7 @@ class CommentOnPostTests(unittest.TestCase):
             driver.scripts,
         )
 
-    def test_comment_falls_back_to_enter_when_ime_action_fails(self):
+    def test_comment_falls_back_to_the_send_icon_before_enter(self):
         class NoImeDriver(FakeDriver):
             def execute_script(self, script, args=None):
                 if script == "mobile: performEditorAction":
@@ -1494,7 +1498,35 @@ class CommentOnPostTests(unittest.TestCase):
                 return super().execute_script(script, args)
 
         elements, refs = build_comment_elements(with_send_button=False)
+        refs["editor"].location = {"x": 80, "y": 1000}
+        refs["editor"].size = {"width": 850, "height": 120}
         driver = NoImeDriver(elements)
+
+        result = comment_on_post(driver, self.URL, "Halo")
+
+        self.assertEqual(result.button_text, "SEND_ICON")
+        self.assertIn(
+            ("mobile: clickGesture", {"x": 1004, "y": 1060}),
+            driver.scripts,
+        )
+        self.assertEqual(driver.keycodes, [])
+        self.assertNotIn(
+            ("mobile: performEditorAction", {"action": "send"}),
+            driver.scripts,
+        )
+
+    def test_comment_falls_back_to_enter_when_ime_and_gestures_fail(self):
+        class NoImeNoWindowDriver(FakeDriver):
+            def execute_script(self, script, args=None):
+                if script == "mobile: performEditorAction":
+                    raise RuntimeError("ime action unsupported")
+                return super().execute_script(script, args)
+
+            def get_window_size(self):
+                raise RuntimeError("no window size")
+
+        elements, refs = build_comment_elements(with_send_button=False)
+        driver = NoImeNoWindowDriver(elements)
 
         result = comment_on_post(driver, self.URL, "Halo")
 
