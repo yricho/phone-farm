@@ -116,6 +116,24 @@ def _short_error(message: Optional[str], limit: int = CONNECT_ERROR_LIMIT) -> st
     return text[: limit - 1].rstrip() + "…"
 
 
+def _job_error_note(error: Any, limit: int = 500) -> str:
+    """Shorten an action error but always keep its trailing UI dump path."""
+
+    text = " ".join(str(error).split())
+    marker = "UI dump:"
+    if marker in text:
+        head, tail = text.split(marker, 1)
+        tail = marker + tail
+        room = max(0, limit - len(tail))
+        head = head.strip()
+        if room <= 0 or not head:
+            return tail[:limit]
+        return f"{head[:room].rstrip()} … {tail}"[:limit]
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
 #: Magic bytes every PNG frame starts with.
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -2255,6 +2273,10 @@ class DashboardState:
                 # Nothing came up: report the job as failed instead of
                 # "succeeded" with a 0/N message, so the badge is not misleading.
                 status = "failed"
+        if job_type == "action" and isinstance(result, dict):
+            if result.get("failed") and not result.get("ok"):
+                # Every device failed: surface the error (and UI dump path).
+                status = "failed"
 
         with self._lock:
             job = self._jobs.get(job_id)
@@ -2671,18 +2693,24 @@ class DashboardState:
         tasks = self.bot.run_on_devices(run, max_workers=self._max_workers)
         devices: Dict[str, Any] = {}
         ok = 0
+        first_error = ""
         for udid, task in tasks.items():
             if task.ok:
                 ok += 1
                 devices[udid] = {"ok": True, "result": _serialize(task.result)}
             else:
                 devices[udid] = {"ok": False, "error": str(task.error)}
+                if not first_error:
+                    first_error = f"{udid}: {_job_error_note(task.error)}"
         failed = len(devices) - ok
+        message = f"{adapter.label} {action}: {ok} ok, {failed} failed"
+        if first_error:
+            message += f" · {first_error}"
         return {
             "ok": ok,
             "failed": failed,
             "devices": devices,
-        }, f"{adapter.label} {action}: {ok} ok, {failed} failed"
+        }, message
 
     def _action_label(
         self,

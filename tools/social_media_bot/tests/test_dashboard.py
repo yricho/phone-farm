@@ -428,6 +428,41 @@ class DashboardStateTests(unittest.TestCase):
             {"target_url": url, "reply_text": "Halo", "status": "replied"},
         )
 
+    def test_action_error_includes_the_ui_dump_in_the_job_message(self):
+        actions = fake_actions()
+
+        def fail(driver, url, text):
+            raise RuntimeError(
+                "the comment text was typed but not sent "
+                "(visible: Write a comment) (UI dump: /tmp/reply.xml, /tmp/reply.png)"
+            )
+
+        actions["reply"] = fail
+        state = dashboard.DashboardState(
+            self.bot, self.rack, max_workers=2, actions=actions
+        )
+        self.addCleanup(state.shutdown)
+        self.bot.connect_devices(self.rack)
+
+        job = state.submit_action(
+            "reply",
+            "all",
+            {"url": "https://www.facebook.com/photo/?fbid=1", "text": "Halo"},
+        )
+        done = wait_job(state, job["id"])
+
+        self.assertEqual(done["status"], "failed")
+        self.assertIn("UI dump: /tmp/reply.xml", done["message"])
+        self.assertIn("d0", done["message"])
+
+    def test_job_error_note_keeps_the_dump_tail(self):
+        note = dashboard._job_error_note(
+            "x" * 800 + " UI dump: C:\\Temp\\reply.xml, C:\\Temp\\reply.png"
+        )
+
+        self.assertIn("UI dump: C:\\Temp\\reply.xml", note)
+        self.assertLessEqual(len(note), 500)
+
     def test_report_action_on_one_device(self):
         self.bot.connect_devices(self.rack)
         url = "https://www.facebook.com/example/posts/1"

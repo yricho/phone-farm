@@ -626,7 +626,10 @@ def comment_on_post(
         )
         log.info("Facebook: comment sent")
         return CommentResult(url, text, STATUS_COMMENTED, button_text)
-    except FacebookAutomationError:
+    except FacebookAutomationError as exc:
+        artifacts = _capture_failure_artifacts(driver, "comment", log)
+        if artifacts:
+            raise FacebookAutomationError(f"{exc} ({artifacts})") from exc
         raise
     except Exception as exc:
         raise FacebookAutomationError(

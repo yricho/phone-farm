@@ -660,6 +660,13 @@ Catatan:
   `_comment_button_locators()` / `_comment_prompt_locators()` pada `facebook.py`.
 - Saat reply gagal, pesan error menyertakan label yang terlihat dan path
   **UI dump** (XML + screenshot); kirim file XML itu untuk analisis locator.
+  Lokasi default: `<tempdir>/gads-social-media-bot/facebook-reply-*.xml` dan
+  `.png` (Windows biasanya `%TEMP%\gads-social-media-bot`). Set
+  `GADS_UI_DUMP_DIR` sebelum menjalankan dashboard untuk memakai folder lain,
+  mis. `set GADS_UI_DUMP_DIR=C:\gads-dumps` (CMD) atau
+  `$env:GADS_UI_DUMP_DIR="C:\gads-dumps"` (PowerShell). Path lengkap muncul di
+  pesan error panel **Jobs**/Activity; job dengan semua device gagal sekarang
+  berstatus `failed` agar detailnya terlihat.
 - Locator komentar dan reply dipakai bersama, jadi perbaikan satu jenis
   postingan ikut membantu yang lain.
 
