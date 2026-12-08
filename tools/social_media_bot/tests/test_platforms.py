@@ -241,6 +241,24 @@ class PlatformRegistryTests(unittest.TestCase):
         self.assertEqual(result, "followed")
         legacy.assert_called_once()
 
+    def test_facebook_adapter_delegates_reply_post(self):
+        adapter = facebook_adapter.FacebookPlatform()
+        sentinel = mock.Mock(status=STATUS_REPLIED)
+        with mock.patch.object(
+            facebook_adapter.facebook_actions,
+            "reply_to_post",
+            return_value=sentinel,
+        ) as legacy:
+            result = adapter.reply_to_post(
+                object(), "https://www.facebook.com/photo/?fbid=1", "Halo"
+            )
+
+        self.assertIs(result, sentinel)
+        legacy.assert_called_once()
+        args, _kwargs = legacy.call_args
+        self.assertEqual(args[1], "https://www.facebook.com/photo/?fbid=1")
+        self.assertEqual(args[2], "Halo")
+
     def test_facebook_adapter_delegates_report_post(self):
         adapter = facebook_adapter.FacebookPlatform()
         sentinel = mock.Mock(status=STATUS_REPORTED)

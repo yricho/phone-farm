@@ -854,6 +854,11 @@ class _LegacyPlatform(PlatformAdapter):
     ) -> Any:
         return self._call("comment", driver, url=url, text=text)
 
+    def reply_to_post(
+        self, driver: Any, url: str, text: str, **kwargs: Any
+    ) -> Any:
+        return self._call("reply", driver, url=url, text=text)
+
     def report_post(
         self, driver: Any, url: str, reason: str = "spam", **kwargs: Any
     ) -> Any:

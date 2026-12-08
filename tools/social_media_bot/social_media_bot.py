@@ -55,6 +55,7 @@ try:  # Support both package and direct-module execution.
         comment_on_post,
         create_post,
         follow_user,
+        reply_to_post,
         report_post,
     )
     from .platforms import (
@@ -85,6 +86,7 @@ except ImportError:  # pragma: no cover - depends on how the module is loaded
         comment_on_post,
         create_post,
         follow_user,
+        reply_to_post,
         report_post,
     )
     from platforms import (  # type: ignore[no-redef]
@@ -134,6 +136,7 @@ __all__ = [
     "follow_user",
     "load_rack",
     "platform_catalog",
+    "reply_to_post",
     "report_post",
 ]
 

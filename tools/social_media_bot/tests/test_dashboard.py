@@ -150,6 +150,11 @@ def fake_actions():
             "comment_text": text,
             "status": "commented",
         },
+        "reply": lambda driver, url, text: {
+            "target_url": url,
+            "reply_text": text,
+            "status": "replied",
+        },
         "report": lambda driver, url, reason: {
             "target_url": url,
             "reason": reason,
@@ -406,6 +411,22 @@ class DashboardStateTests(unittest.TestCase):
             done["result"]["devices"]["d1"]["result"]["post_text"], "Halo"
         )
         self.assertEqual(self.bot.run_calls, [])
+
+    def test_reply_action_on_one_device(self):
+        self.bot.connect_devices(self.rack)
+        url = "https://www.facebook.com/photo/?fbid=123"
+
+        job = self.state.submit_action(
+            "reply", "d1", {"url": url, "text": "Halo"}
+        )
+        done = wait_job(self.state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertIn("Reply", done["label"])
+        self.assertEqual(
+            done["result"]["devices"]["d1"]["result"],
+            {"target_url": url, "reply_text": "Halo", "status": "replied"},
+        )
 
     def test_report_action_on_one_device(self):
         self.bot.connect_devices(self.rack)

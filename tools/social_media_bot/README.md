@@ -614,6 +614,49 @@ Nilai balik `CommentResult` berisi `target_url`, `comment_text`, `status`
 di `_comment_button_locators()`, `_comment_editor_locators()`, dan
 `_send_button_locators()` pada `facebook.py`.
 
+### Reply ke postingan Facebook (foto, video, grup)
+
+`reply_to_post(driver, target_url, reply_text)` memakai alur komentar yang sama
+tetapi mengembalikan `EngagementResult` dengan status **`replied`** — dipakai
+oleh aksi **Reply to post** di dashboard. Di Facebook, reply ke sebuah
+postingan memang berupa komentar.
+
+URL yang didukung sama seperti komentar:
+
+- postingan biasa: `/permalink.php?story_fbid=...&id=...`, `/groups/<id>/posts/<id>/`;
+- foto: `/photo/?fbid=...&set=a....` (termasuk **foto grup** `set=gm...&idorvanity=...`);
+- video: `/<page>/videos/<slug>/<id>/`;
+- reel: `/reel/<id>/`;
+- deep link `fb://...`.
+
+Alur akan mencoba tombol **Comment/Komentari** atau placeholder
+**“Write a comment”/“Tulis komentar”** terlebih dahulu, baru mengetik dan
+mengirim lewat **Send/Kirim**, IME “send”, atau tombol Enter. Ini membuat foto
+dan video yang composer-nya baru muncul setelah placeholder di-tap tetap bisa
+dibalas.
+
+Contoh:
+
+```python
+from social_media_bot import reply_to_post
+
+result = reply_to_post(
+    driver,
+    "https://www.facebook.com/photo/?fbid=10246249615517261&set=a.1480537136354",
+    "Nice photo!",
+)
+print(result.status)  # replied
+```
+
+Catatan:
+
+- Postingan di grup tertutup, postingan yang komentarnya dimatikan, atau akun
+  yang tidak punya izin komentar tetap akan gagal dengan pesan error yang jelas.
+- Jika tombol/placeholder komentar berbeda di versi Facebook tertentu, sesuaikan
+  `_comment_button_locators()` / `_comment_prompt_locators()` pada `facebook.py`.
+- Locator komentar dan reply dipakai bersama, jadi perbaikan satu jenis
+  postingan ikut membantu yang lain.
+
 ## Report postingan Facebook
 
 `report_post(driver, target_url, reason="spam")` membuka postingan di app
@@ -1093,6 +1136,7 @@ File utama: `dashboard.py` (state/job queue/HTTP API/CLI) dan `dashboard_ui/`
 | `follow_user(driver, username, *, delay_range=(3, 7), timeout=20, package=...)` | Flow Facebook: buka app, cari username, buka profil, tekan Follow; jeda acak 3–7 detik antar langkah. Mengembalikan `FollowResult`. |
 | `create_post(driver, post_text, *, delay_range=(3, 7), timeout=20, package=...)` | Flow Facebook: buka app, tap composer "What's on your mind", ketik `post_text`, tekan Post; jeda acak 3–7 detik. Mengembalikan `PostResult`. |
 | `comment_on_post(driver, target_url, comment_text, *, delay_range=(3, 7), timeout=20, package=...)` | Buka URL/deep link postingan di app Facebook, buka kotak komentar, ketik dan kirim komentar; jeda acak 3–7 detik. Mengembalikan `CommentResult`. |
+| `reply_to_post(driver, target_url, reply_text, *, delay_range=(3, 7), timeout=20, package=...)` | Flow Facebook untuk membalas postingan/foto/video/grup: buka URL, buka komentar/placeholder, ketik dan kirim; mengembalikan `EngagementResult` status `replied`. |
 | `report_post(driver, target_url, reason="spam", *, delay_range=(3, 7), timeout=20, package=...)` | Buka postingan Facebook, menu "Report post", pilih alasan, submit sampai konfirmasi; mengembalikan `EngagementResult` (`reported`/`already_reported`). |
 | `reconnect_device(udid, *, attempts=3, delay=2.0)` | Menutup driver lama dan membuat session baru dengan retry. |
 | `disconnect_device(udid, *, ignore_missing=False)` | Menutup satu session. |

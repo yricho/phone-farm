@@ -45,6 +45,11 @@ class FacebookPlatform(PlatformAdapter):
     ) -> Any:
         return facebook_actions.comment_on_post(driver, url, text, **kwargs)
 
+    def reply_to_post(
+        self, driver: Any, url: str, text: str, **kwargs: Any
+    ) -> Any:
+        return facebook_actions.reply_to_post(driver, url, text, **kwargs)
+
     def report_post(
         self, driver: Any, url: str, reason: str = "spam", **kwargs: Any
     ) -> Any:

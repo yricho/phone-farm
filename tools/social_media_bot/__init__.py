@@ -17,6 +17,7 @@ from .facebook import (
     comment_on_post,
     create_post,
     follow_user,
+    reply_to_post,
     report_post,
 )
 from .platforms import (
@@ -62,6 +63,7 @@ __all__ = [
     "default_platforms",
     "follow_user",
     "load_rack",
+    "reply_to_post",
     "report_post",
     "platform_catalog",
     "sequential_rack",

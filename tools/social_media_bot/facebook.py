@@ -30,6 +30,7 @@ try:
         STATUS_COMMENTED,
         STATUS_FOLLOWED,
         STATUS_POSTED,
+        STATUS_REPLIED,
         STATUS_REPORTED,
         CommentResult,
         EngagementResult,
@@ -44,6 +45,7 @@ except ImportError:  # pragma: no cover - direct module execution
         STATUS_COMMENTED,
         STATUS_FOLLOWED,
         STATUS_POSTED,
+        STATUS_REPLIED,
         STATUS_REPORTED,
         CommentResult,
         EngagementResult,
@@ -63,6 +65,7 @@ __all__ = [
     "comment_on_post",
     "create_post",
     "follow_user",
+    "reply_to_post",
     "report_post",
 ]
 
@@ -347,6 +350,89 @@ def _publish_post(
     return PostResult(text, STATUS_POSTED, _element_text(post_button))
 
 
+def _submit_post_comment(
+    driver: Any,
+    url: str,
+    text: str,
+    package: str,
+    timeout: float,
+    low: float,
+    high: float,
+    log: logging.Logger,
+    *,
+    action: str,
+) -> str:
+    """Open *url*, type *text* into the comment box, and submit it.
+
+    Shared by :func:`comment_on_post` and :func:`reply_to_post`: on Facebook a
+    reply to a post is a comment, and photo/video/group posts use the same
+    comment button/editor/send building blocks.
+    """
+
+    log.info("Facebook: opening the post URL")
+    _open_url(driver, url, package, log)
+    _wait_for_foreground(driver, package, timeout, log)
+    _pause(low, high, log, "opening the post")
+
+    editor = _find_displayed(driver, _comment_editor_locators())
+    if editor is None:
+        editor = _open_comment_prompt(driver, timeout, low, high, log)
+    if editor is None:
+        comment_button = _wait_for_any(
+            driver, _comment_button_locators(), timeout, "the comment button"
+        )
+        if not _tap_element(driver, comment_button, log):
+            # Some photo/video action bars expose a plain label instead of a
+            # clickable button; a coordinate tap handles those.
+            comment_button.click()
+        _pause(low, high, log, "opening the comment box")
+        editor = _wait_for_any(
+            driver,
+            _comment_editor_locators(),
+            timeout,
+            "the comment editor",
+            required=False,
+        )
+        if editor is None:
+            editor = _open_comment_prompt(driver, timeout, low, high, log)
+    if editor is None:
+        raise FacebookAutomationError(
+            "the comment editor did not appear (is the post visible?)"
+        )
+
+    editor.click()
+    _clear(editor, log)
+    editor.send_keys(text)
+    _pause(low, high, log, f"typing the {action}")
+
+    button_text = _submit_comment(driver, log)
+    _pause(low, high, log, f"sending the {action}")
+    return button_text
+
+
+def _open_comment_prompt(
+    driver: Any,
+    timeout: float,
+    low: float,
+    high: float,
+    log: logging.Logger,
+) -> Any:
+    """Tap a "Write a comment" placeholder and return the editor it opens."""
+
+    prompt = _find_displayed(driver, _comment_prompt_locators())
+    if prompt is None:
+        return None
+    _tap_element(driver, prompt, log)
+    _pause(low, high, log, "opening the comment editor")
+    return _wait_for_any(
+        driver,
+        _comment_editor_locators(),
+        min(timeout, 10.0),
+        "the comment editor",
+        required=False,
+    )
+
+
 def comment_on_post(
     driver: Any,
     target_url: str,
@@ -363,6 +449,10 @@ def comment_on_post(
     ``mobile: startActivity`` fallback) so it lands inside the Facebook app
     instead of a browser. Then the comment box is opened, the text typed and
     the comment sent (Send/Kirim button, IME "send" action, or Enter key).
+
+    Works for regular posts, photos, videos, reels and group posts: when no
+    comment editor is visible the flow taps the "Comment"/"Komentari" action or
+    the "Write a comment" placeholder first.
 
     A random pause (default **3-7 seconds**) separates every step.
 
@@ -394,33 +484,17 @@ def comment_on_post(
 
     log.info("Facebook: commenting on %s", url)
     try:
-        log.info("Facebook: opening the post URL")
-        _open_url(driver, url, package, log)
-        _wait_for_foreground(driver, package, timeout, log)
-        _pause(low, high, log, "opening the post")
-
-        editor = _find_displayed(driver, _comment_editor_locators())
-        if editor is None:
-            comment_button = _wait_for_any(
-                driver, _comment_button_locators(), timeout, "the comment button"
-            )
-            comment_button.click()
-            _pause(low, high, log, "opening the comment box")
-            editor = _wait_for_any(
-                driver,
-                _comment_editor_locators(),
-                timeout,
-                "the comment editor",
-            )
-
-        editor.click()
-        _clear(editor, log)
-        editor.send_keys(text)
-        _pause(low, high, log, "typing the comment")
-
-        button_text = _submit_comment(driver, log)
-        _pause(low, high, log, "sending the comment")
-
+        button_text = _submit_post_comment(
+            driver,
+            url,
+            text,
+            package,
+            timeout,
+            low,
+            high,
+            log,
+            action="comment",
+        )
         log.info("Facebook: comment sent")
         return CommentResult(url, text, STATUS_COMMENTED, button_text)
     except FacebookAutomationError:
@@ -428,6 +502,75 @@ def comment_on_post(
     except Exception as exc:
         raise FacebookAutomationError(
             f"comment_on_post({url!r}) failed on {package}: {exc}"
+        ) from exc
+
+
+def reply_to_post(
+    driver: Any,
+    target_url: str,
+    reply_text: str,
+    *,
+    delay_range: Sequence[float] = DEFAULT_DELAY_RANGE,
+    timeout: float = 20.0,
+    package: str = FACEBOOK_PACKAGE,
+    logger: Optional[logging.Logger] = None,
+) -> EngagementResult:
+    """Reply to a Facebook post (photo, video, reel, group post or status).
+
+    On Facebook a reply to a post is a comment. This flow accepts the same
+    content URLs as :func:`comment_on_post`, opens the post, opens the comment
+    box (button or "Write a comment" placeholder), types *reply_text* and
+    submits it. It is used by the dashboard's **Reply to post** action.
+
+    A random pause (default **3-7 seconds**) separates every step.
+
+    Args:
+        driver: Connected Appium ``WebDriver``, e.g. ``bot.get_driver(udid)``.
+        target_url: Post URL, ``http(s)://...`` or an ``fb://`` deep link.
+            Photo (``/photo/?fbid=...``), group photo (``set=gm...``), video
+            (``/<page>/videos/...``), reel and regular post URLs are accepted.
+        reply_text: Reply body. Must not be blank; at most 8,000 characters.
+        delay_range: ``(min, max)`` seconds between steps.
+        timeout: Seconds to wait for each UI element.
+        package: Facebook package name (``com.facebook.lite`` for Lite).
+        logger: Optional logger; defaults to a module-level logger.
+
+    Returns:
+        :class:`EngagementResult` with status ``"replied"``.
+
+    Raises:
+        ValueError: *target_url*, *reply_text*, *delay_range* or *timeout* is
+            invalid.
+        FacebookAutomationError: The post/comment box could not be opened, or
+            the reply could not be submitted.
+    """
+    url = _normalize_target_url(target_url)
+    text = _normalize_comment_text(reply_text)
+    if timeout <= 0:
+        raise ValueError("timeout must be > 0")
+    low, high = _validate_delay_range(delay_range)
+    log = logger or logging.getLogger(__name__)
+
+    log.info("Facebook: replying to %s", url)
+    try:
+        button_text = _submit_post_comment(
+            driver,
+            url,
+            text,
+            package,
+            timeout,
+            low,
+            high,
+            log,
+            action="reply",
+        )
+        log.info("Facebook: reply sent")
+        return EngagementResult(url, "reply", STATUS_REPLIED, button_text)
+    except FacebookAutomationError:
+        raise
+    except Exception as exc:
+        raise FacebookAutomationError(
+            f"reply_to_post({url!r}) failed on {package}: {exc}"
         ) from exc
 
 
@@ -2391,16 +2534,48 @@ def _done_button_locators() -> List[Locator]:
     return locators
 
 
+#: Comment-composer placeholders used by feed, photo, video and group posts.
+_COMMENT_PROMPTS = (
+    "Write a comment",
+    "Tulis komentar",
+    "Add a comment",
+    "Tambahkan komentar",
+    "Comment as",
+    "Komentari sebagai",
+    "Write a reply",
+    "Tulis balasan",
+    "Reply as",
+    "Balas sebagai",
+)
+
+
 def _comment_button_locators() -> List[Locator]:
-    return [
+    """Comment/reply actions of a post across feed, photo and video pages."""
+
+    return _exact_label_locators(
         (
-            BY_XPATH,
-            '//*[@content-desc="Comment" or @text="Comment" '
-            'or @content-desc="Komentari" or @text="Komentari"]',
-        ),
-        (BY_ACCESSIBILITY_ID, "Comment"),
-        (BY_ACCESSIBILITY_ID, "Komentari"),
-    ]
+            "Comment",
+            "Comments",
+            "Komentari",
+            "Komentar",
+            "Reply",
+            "Balas",
+            "View comments",
+            "Lihat komentar",
+            "View all comments",
+            "Lihat semua komentar",
+        )
+    ) + _contains_label_locators(
+        ("View comments", "Lihat komentar", "Lihat semua komentar")
+    )
+
+
+def _comment_prompt_locators() -> List[Locator]:
+    """The "Write a comment" placeholder that opens the composer."""
+
+    return _exact_label_locators(_COMMENT_PROMPTS) + _contains_label_locators(
+        _COMMENT_PROMPTS
+    )
 
 
 def _comment_editor_locators() -> List[Locator]:

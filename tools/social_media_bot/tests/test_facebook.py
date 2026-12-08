@@ -21,6 +21,7 @@ from facebook import (  # noqa: E402
     comment_on_post,
     create_post,
     follow_user,
+    reply_to_post,
     report_post,
 )
 
@@ -1588,6 +1589,131 @@ class CommentOnPostTests(unittest.TestCase):
         for call in uniform.call_args_list:
             self.assertEqual(call, mock.call(3.0, 7.0))
         self.assertGreaterEqual(self.sleep.call_args_list.count(mock.call(5.0)), 3)
+
+
+class ReplyPostTests(unittest.TestCase):
+    PHOTO_URL = (
+        "https://www.facebook.com/photo/?fbid=10246249615517261"
+        "&set=a.1480537136354"
+    )
+    GROUP_PHOTO_URL = (
+        "https://www.facebook.com/photo/?fbid=3190028814519348"
+        "&set=gm.2137678366788112&idorvanity=1755262315029721"
+    )
+    VIDEO_URL = (
+        "https://www.facebook.com/KOMPAScom/videos/"
+        "baca-selengkapnya-httpsnasionalkompascomread2026120805533031"
+        "di-balik-kerusuhan-p/4718181941834400/"
+    )
+
+    def setUp(self):
+        sleep_patcher = mock.patch.object(facebook.time, "sleep")
+        self.sleep = sleep_patcher.start()
+        self.addCleanup(sleep_patcher.stop)
+
+    def test_reply_to_regular_post(self):
+        elements, refs = build_comment_elements()
+        driver = FakeDriver(elements)
+
+        result = reply_to_post(
+            driver,
+            "https://www.facebook.com/permalink.php?story_fbid=123&id=456",
+            "Halo",
+            delay_range=(0, 0),
+            timeout=0.1,
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_REPLIED)
+        self.assertTrue(result.done)
+        self.assertEqual(result.action, "reply")
+        self.assertEqual(refs["editor"].text, "Halo")
+        self.assertEqual(refs["send_button"].clicked, 1)
+
+    def test_reply_to_photo_group_photo_and_video_urls(self):
+        urls = (
+            self.PHOTO_URL,
+            self.GROUP_PHOTO_URL,
+            self.VIDEO_URL,
+            "https://www.facebook.com/groups/123/posts/456/",
+            "https://www.facebook.com/reel/9876543210/",
+            "fb://photo/?fbid=1234567890",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                elements, refs = build_comment_elements()
+                driver = FakeDriver(elements)
+
+                result = reply_to_post(
+                    driver, url, "Balasan", delay_range=(0, 0), timeout=0.1
+                )
+
+                self.assertEqual(result.status, facebook.STATUS_REPLIED)
+                self.assertEqual(result.target_url, url)
+                self.assertEqual(refs["editor"].text, "Balasan")
+                self.assertTrue(
+                    any(
+                        script == "mobile: deepLink"
+                        and (args or {}).get("url") == url
+                        for script, args in driver.scripts
+                    )
+                )
+
+    def test_reply_taps_the_write_a_comment_placeholder(self):
+        editor = FakeElement(
+            class_name="android.widget.EditText", displayed=False
+        )
+        prompt = RevealOnClickElement(
+            editor, text="Write a comment…"
+        )
+        send = FakeElement(
+            text="Send",
+            content_desc="Send",
+            class_name="android.widget.Button",
+        )
+        driver = FakeDriver([prompt, editor, send])
+
+        result = reply_to_post(
+            driver, self.PHOTO_URL, "Halo foto", delay_range=(0, 0), timeout=0.1
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_REPLIED)
+        self.assertEqual(prompt.clicked, 1)
+        self.assertEqual(editor.text, "Halo foto")
+        self.assertEqual(send.clicked, 1)
+
+    def test_reply_opens_the_comment_box_when_the_editor_is_hidden(self):
+        elements, refs = build_comment_elements(editor_visible=False)
+        driver = FakeDriver(elements)
+
+        result = reply_to_post(
+            driver, self.VIDEO_URL, "Halo video", delay_range=(0, 0), timeout=0.1
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_REPLIED)
+        self.assertEqual(refs["comment_button"].clicked, 1)
+        self.assertEqual(refs["editor"].text, "Halo video")
+
+    def test_reply_validates_arguments(self):
+        driver = FakeDriver([])
+        for text in ("", "   "):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    reply_to_post(driver, self.PHOTO_URL, text)
+        with self.assertRaises(ValueError):
+            reply_to_post(driver, "bukan-url", "Halo")
+        with self.assertRaises(ValueError):
+            reply_to_post(driver, self.PHOTO_URL, "Halo", timeout=0)
+
+    def test_reply_default_random_delay_is_between_3_and_7_seconds(self):
+        elements, _refs = build_comment_elements()
+        driver = FakeDriver(elements)
+
+        with mock.patch.object(facebook.random, "uniform", return_value=5.0) as uniform:
+            result = reply_to_post(driver, self.PHOTO_URL, "Halo")
+
+        self.assertTrue(result.done)
+        for call in uniform.call_args_list:
+            self.assertEqual(call, mock.call(3.0, 7.0))
 
 
 class ReportPostTests(unittest.TestCase):
