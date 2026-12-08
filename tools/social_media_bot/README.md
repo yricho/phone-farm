@@ -310,13 +310,13 @@ Registry `platforms/` menyatukan 5 jaringan dengan capability matrix. Aksi yang
 tidak didukung tidak muncul sebagai pilihan di dashboard dan ditolak server
 (HTTP 400).
 
-| Platform | Key | Package | Follow | Post teks | Comment | Like / Save / Reply |
-| --- | --- | --- | --- | --- | --- | --- |
-| Facebook | `facebook` | `com.facebook.katana` | ✅ | ✅ | ✅ | ✅ |
-| Instagram | `instagram` | `com.instagram.android` | ✅ | ❌ butuh media | ✅ | ✅ |
-| Threads | `threads` | `com.instagram.barcelona` | ✅ | ✅ maks 500 char | ✅ | ✅ |
-| X | `x` | `com.twitter.android` | ✅ | ✅ maks 280 char | ✅ (reply) | ✅ |
-| TikTok | `tiktok` | `com.zhiliaoapp.musically` | ✅ | ❌ butuh video | ✅ | ✅ |
+| Platform | Key | Package | Follow | Post teks | Comment | Like / Save / Reply | Report |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Facebook | `facebook` | `com.facebook.katana` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Instagram | `instagram` | `com.instagram.android` | ✅ | ❌ butuh media | ✅ | ✅ | ❌ |
+| Threads | `threads` | `com.instagram.barcelona` | ✅ | ✅ maks 500 char | ✅ | ✅ | ❌ |
+| X | `x` | `com.twitter.android` | ✅ | ✅ maks 280 char | ✅ (reply) | ✅ | ❌ |
+| TikTok | `tiktok` | `com.zhiliaoapp.musically` | ✅ | ❌ butuh video | ✅ | ✅ | ❌ |
 
 Catatan:
 
@@ -331,7 +331,8 @@ Catatan:
   `EngagementResult`).
 - Locator **like/save/reply** bersifat generik (Like/Suka, Save/Simpan,
   Reply/Balas). Verifikasi ulang di device dan versi aplikasi produksi sebelum
-  dipakai massal.
+  dipakai massal. **Report** punya flow khusus Facebook (lihat bagian
+  **Report postingan Facebook**); platform lain menolak aksi `report`.
 
 Pemakaian langsung:
 
@@ -613,6 +614,76 @@ Nilai balik `CommentResult` berisi `target_url`, `comment_text`, `status`
 di `_comment_button_locators()`, `_comment_editor_locators()`, dan
 `_send_button_locators()` pada `facebook.py`.
 
+## Report postingan Facebook
+
+`report_post(driver, target_url, reason="spam")` membuka postingan di app
+Facebook, menekan menu **“…”** → **Report post** / **Laporkan postingan**,
+memilih alasan, lalu menekan tombol konfirmasi sampai Facebook menampilkan
+layar **“Thanks for reporting”** / **“Terima kasih telah melaporkan”**. Jeda
+acak **3–7 detik** diterapkan antar langkah.
+
+```python
+from social_media_bot import report_post
+
+result = report_post(
+    driver,
+    "https://www.facebook.com/example/posts/1234567890",
+    reason="spam",
+)
+print(result.status)      # reported / already_reported
+print(result.done)        # True
+print(result.button_text) # teks konfirmasi Facebook
+```
+
+Untuk satu rak:
+
+```python
+results = bot.run_on_devices(
+    lambda driver, udid: report_post(driver, post_url, "scam"),
+    max_workers=4,
+)
+```
+
+Parameter `report_post`:
+
+| Parameter | Default | Keterangan |
+| --- | --- | --- |
+| `driver` | wajib | Driver Appium, mis. `bot.get_driver(udid)` |
+| `target_url` | wajib | URL postingan `http(s)://...` atau deep link `fb://...` |
+| `reason` | `spam` | Kunci alasan atau label persis yang muncul di layar |
+| `delay_range` | `(3.0, 7.0)` | Rentang jeda acak antar langkah, dalam detik |
+| `timeout` | `20.0` | Batas tunggu tiap elemen UI |
+| `package` | `com.facebook.katana` | Ganti ke `com.facebook.lite` untuk FB Lite |
+| `logger` | module logger | Logger opsional |
+
+Alasan yang dikenali (Inggris/Indonesia): `spam`, `harassment`,
+`false_information`, `scam`, `hate_speech`, `violence`, `nudity`, dan
+`i_dont_like`. Alasan lain bisa dikirim sebagai label persis dari layar
+Facebook (mis. `"Something else"`).
+
+Alur:
+
+1. buka URL postingan + tunggu Facebook foreground;
+2. jika postingan sudah pernah dilaporkan, langsung mengembalikan
+   `already_reported`;
+3. tap tombol overflow **“More options”** / **“Opsi lainnya”**;
+4. tap **“Report post”** / **“Laporkan postingan”**; bila muncul pilihan
+   **“Report to Facebook”**, itu dipilih dulu;
+5. pilih alasan yang diminta, lalu tap **Submit/Kirim/Next/Done** sampai
+   konfirmasi muncul;
+6. kembalikan `EngagementResult(action="report", status="reported")`.
+
+Peringatan:
+
+- Report adalah aksi **destruktif dan sensitif**; uji dulu di satu akun/HP.
+- Dialog report Facebook berbeda antar versi app, negara, dan bahasa. Jika
+  alasan tidak ditemukan, fungsi gagal dengan pesan berisi label yang terlihat
+  (`visible: ...`), bukan memilih alasan lain secara diam-diam.
+- Jika konfirmasi tidak muncul, fungsi melempar `FacebookAutomationError`.
+- Locator ada di `_post_menu_locators()`, `_report_menu_locators()`,
+  `_report_reason_locators()`, `_report_progress_locators()`, dan
+  `_report_confirmation_locators()` pada `facebook.py`.
+
 ## Recovery HP yang drop
 
 ```python
@@ -738,11 +809,11 @@ Fitur:
   ini di-ignore Git dan juga menyimpan daily limit/analytics serta status mute
   suara per device;
 - **Run action**: pilih **platform** (Facebook, Instagram, Threads, X,
-  TikTok); aksi follow/post/comment/**like/save/reply** muncul sesuai
+  TikTok); aksi follow/post/comment/**like/save/reply/report** muncul sesuai
   capability platform, target semua device atau satu device;
 - **Campaign**: kirim satu teks post ke beberapa platform sekaligus dengan jeda
   antar platform, target device, dan jadwal opsional;
-- **Automation**: batas harian per device (follow/post/comment/like/save/reply),
+- **Automation**: batas harian per device (follow/post/comment/like/save/reply/report),
   tombol **Reset limit** untuk mengosongkan pemakaian hari ini (batas yang
   dikonfigurasi & analytics tidak ikut hilang), health check Appium, analytics
   hari ini, dan browser notification;
@@ -925,7 +996,7 @@ API yang dipakai UI:
 | `POST` | `/api/apps/close` | `{"target": "all"\|"<udid>", "platforms": ["facebook", ...]}` — tutup aplikasi platform (job) |
 | `POST` | `/api/connect` | Body `{}` atau `{"udids": [...]}`; antrekan connect |
 | `POST` | `/api/disconnect` | Antrekan disconnect all |
-| `POST` | `/api/action` | `{"platform": "...", "action": "follow\|post\|comment\|like\|save\|reply", "target": "all\|<udid>", "params": {...}, "schedule_at": "ISO-8601 optional"}` |
+| `POST` | `/api/action` | `{"platform": "...", "action": "follow\|post\|comment\|like\|save\|reply\|report", "target": "all\|<udid>", "params": {...}, "schedule_at": "ISO-8601 optional"}` |
 | `POST` | `/api/bulk` | `{"platform": ..., "action": ..., "target": ..., "items": ["..."], "interval": 0, "retries": 0, "schedule_at": "optional"}` |
 | `POST` | `/api/campaign` | `{"text": "...", "platforms": ["facebook", "x"], "target": "all", "interval": 5, "schedule_at": "optional"}` |
 | `POST` | `/api/health` | Health check Appium untuk device ter-connect |
@@ -1022,6 +1093,7 @@ File utama: `dashboard.py` (state/job queue/HTTP API/CLI) dan `dashboard_ui/`
 | `follow_user(driver, username, *, delay_range=(3, 7), timeout=20, package=...)` | Flow Facebook: buka app, cari username, buka profil, tekan Follow; jeda acak 3–7 detik antar langkah. Mengembalikan `FollowResult`. |
 | `create_post(driver, post_text, *, delay_range=(3, 7), timeout=20, package=...)` | Flow Facebook: buka app, tap composer "What's on your mind", ketik `post_text`, tekan Post; jeda acak 3–7 detik. Mengembalikan `PostResult`. |
 | `comment_on_post(driver, target_url, comment_text, *, delay_range=(3, 7), timeout=20, package=...)` | Buka URL/deep link postingan di app Facebook, buka kotak komentar, ketik dan kirim komentar; jeda acak 3–7 detik. Mengembalikan `CommentResult`. |
+| `report_post(driver, target_url, reason="spam", *, delay_range=(3, 7), timeout=20, package=...)` | Buka postingan Facebook, menu "Report post", pilih alasan, submit sampai konfirmasi; mengembalikan `EngagementResult` (`reported`/`already_reported`). |
 | `reconnect_device(udid, *, attempts=3, delay=2.0)` | Menutup driver lama dan membuat session baru dengan retry. |
 | `disconnect_device(udid, *, ignore_missing=False)` | Menutup satu session. |
 | `disconnect_all()` | Menutup semua session; kegagalan satu HP hanya di-log. Mengembalikan jumlah session yang ditutup. Idempotent. |
@@ -1115,7 +1187,7 @@ python3 dashboard.py --manifest rack-01.json \
 ```
 
 Nilai ini diteruskan sebagai `delay_range` ke setiap aksi (follow/post/comment/
-like/save/reply), baik job tunggal, bulk, maupun campaign. Bisa juga diatur dari
+like/save/reply/report), baik job tunggal, bulk, maupun campaign. Bisa juga diatur dari
 kode: `SocialMediaBot(action_delay_range=(1.0, 2.5))`.
 
 > Jeda 3–7 detik itu **disengaja untuk anti-ban**. Menurunkannya menaikkan
@@ -1269,7 +1341,7 @@ di layar teks), alur
 `comment_on_post` (deep link, kotak komentar tersembunyi, label Indonesia,
 fallback IME/Enter, URL gagal dibuka, foreground gagal, validasi, delay acak),
 registry & capability 5 platform (Instagram, Threads, X, TikTok), flow
-follow/post/comment/like/save/reply lintas platform, penolakan post media-only,
+follow/post/comment/like/save/reply/report lintas platform, penolakan post media-only,
 dashboard (job connect/disconnect/close apps/action, bulk campaign follow/comment +
 progress, retry item gagal, cancel, platform dispatch, **scheduler persisten,
 campaign lintas platform, daily limit, **reset pemakaian limit harian**,

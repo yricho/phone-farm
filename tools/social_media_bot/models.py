@@ -15,6 +15,8 @@ __all__ = [
     "STATUS_LIKED",
     "STATUS_POSTED",
     "STATUS_REPLIED",
+    "STATUS_REPORTED",
+    "STATUS_ALREADY_REPORTED",
     "STATUS_SAVED",
 ]
 
@@ -25,6 +27,8 @@ STATUS_COMMENTED = "commented"
 STATUS_LIKED = "liked"
 STATUS_SAVED = "saved"
 STATUS_REPLIED = "replied"
+STATUS_REPORTED = "reported"
+STATUS_ALREADY_REPORTED = "already_reported"
 
 
 @dataclass(frozen=True)
@@ -85,4 +89,6 @@ class EngagementResult:
             STATUS_LIKED,
             STATUS_SAVED,
             STATUS_REPLIED,
+            STATUS_REPORTED,
+            STATUS_ALREADY_REPORTED,
         }

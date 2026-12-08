@@ -150,6 +150,11 @@ def fake_actions():
             "comment_text": text,
             "status": "commented",
         },
+        "report": lambda driver, url, reason: {
+            "target_url": url,
+            "reason": reason,
+            "status": "reported",
+        },
     }
 
 
@@ -401,6 +406,55 @@ class DashboardStateTests(unittest.TestCase):
             done["result"]["devices"]["d1"]["result"]["post_text"], "Halo"
         )
         self.assertEqual(self.bot.run_calls, [])
+
+    def test_report_action_on_one_device(self):
+        self.bot.connect_devices(self.rack)
+        url = "https://www.facebook.com/example/posts/1"
+
+        job = self.state.submit_action(
+            "report", "d1", {"url": url, "reason": "spam"}
+        )
+        done = wait_job(self.state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertIn("Report (spam)", done["label"])
+        self.assertEqual(
+            done["result"]["devices"]["d1"]["result"],
+            {"target_url": url, "reason": "spam", "status": "reported"},
+        )
+        self.assertEqual(self.bot.run_calls, [])
+
+    def test_report_action_validates_url_and_reason(self):
+        url = "https://www.facebook.com/example/posts/1"
+        with self.assertRaises(ValueError):
+            self.state.submit_action("report", "all", {"url": url})
+        with self.assertRaises(ValueError):
+            self.state.submit_action(
+                "report", "all", {"url": url, "reason": "  "}
+            )
+        with self.assertRaises(ValueError):
+            self.state.submit_action(
+                "report", "all", {"url": url, "reason": "spam", "text": "x"}
+            )
+
+    def test_bulk_report_defaults_the_reason(self):
+        self.bot.connect_devices(self.rack)
+
+        job = self.state.submit_bulk(
+            "report",
+            [
+                "https://www.facebook.com/example/posts/1 | spam",
+                "https://www.facebook.com/example/posts/2",
+            ],
+            target="d0",
+        )
+        done = wait_job(self.state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        items = done["result"]["items"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["params"]["reason"], "spam")
+        self.assertEqual(items[1]["params"]["reason"], "spam")
 
     def test_random_text_posts_a_different_text_per_device(self):
         self.bot.connect_devices(self.rack)
@@ -1389,6 +1443,10 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertIn('id="campaign-text"', body)
         self.assertIn('id="accordion-automation"', body)
         self.assertIn('id="limit-follow"', body)
+        self.assertIn('id="limit-report"', body)
+        self.assertIn('id="field-reason-wrap"', body)
+        self.assertIn('id="field-reason"', body)
+        self.assertIn('value="spam"', body)
         self.assertIn('id="health-check"', body)
         self.assertIn('id="notify-enable"', body)
         self.assertIn('id="btn-theme"', body)
@@ -1457,6 +1515,9 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertIn("/thumbnail", script)
         self.assertIn("pollConsolePreview", script)
         self.assertIn("gads.console.preview", script)
+        self.assertIn('report: "Report post"', script)
+        self.assertIn("field-reason", script)
+        self.assertIn('report: ["url", "reason"]', script)
         self.assertIn("closeAccordion", script)
         self.assertIn("setButtonLabel", script)
         self.assertIn("icon(\"x\")", script)

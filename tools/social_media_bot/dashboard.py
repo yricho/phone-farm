@@ -775,6 +775,7 @@ DEFAULT_DAILY_LIMITS = {
     "like": 50,
     "save": 50,
     "reply": 30,
+    "report": 10,
 }
 
 #: Key names exposed by the live screen controls.
@@ -802,6 +803,7 @@ ACTION_FIELDS: Dict[str, Sequence[str]] = {
     "like": ("url",),
     "save": ("url",),
     "reply": ("url", "text"),
+    "report": ("url", "reason"),
 }
 
 #: Dashboard action key -> platform adapter method name.
@@ -812,6 +814,7 @@ ACTION_METHODS: Dict[str, str] = {
     "like": "like_post",
     "save": "save_post",
     "reply": "reply_to_post",
+    "report": "report_post",
 }
 
 
@@ -850,6 +853,11 @@ class _LegacyPlatform(PlatformAdapter):
         self, driver: Any, url: str, text: str, **kwargs: Any
     ) -> Any:
         return self._call("comment", driver, url=url, text=text)
+
+    def report_post(
+        self, driver: Any, url: str, reason: str = "spam", **kwargs: Any
+    ) -> Any:
+        return self._call("report", driver, url=url, reason=reason)
 
 
 class DashboardLogHandler(logging.Handler):
@@ -1987,6 +1995,18 @@ class DashboardState:
                         f"item #{index} must look like 'url | teks'"
                     )
                 parsed.append({"url": url.strip(), "text": text.strip()})
+            elif action == "report":
+                url, separator, reason = item.partition("|")
+                if not url.strip():
+                    raise ValueError(
+                        f"item #{index} must look like 'url | alasan'"
+                    )
+                parsed.append(
+                    {
+                        "url": url.strip(),
+                        "reason": reason.strip() or "spam",
+                    }
+                )
             elif action in {"like", "save"}:
                 parsed.append({"url": item.strip()})
             elif action == "follow":
@@ -2493,6 +2513,10 @@ class DashboardState:
         if action in {"comment", "reply"}:
             url = item.get("url", "")
             return f"{url} · {text}" if url else text
+        if action == "report":
+            url = item.get("url", "")
+            reason = item.get("reason", "spam")
+            return f"{url} · {reason}"
         if action in {"like", "save"}:
             return item.get("url", "")
         return text
@@ -2681,6 +2705,9 @@ class DashboardState:
             return f"{prefix}{action.title()} · {target_label}"
         if action == "reply":
             return f"{prefix}Reply · {target_label}"
+        if action == "report":
+            reason = params.get("reason", "spam")
+            return f"{prefix}Report ({reason}) · {target_label}"
         return f"{prefix}{action} · {target_label}"  # pragma: no cover
 
     # ------------------------------------------------------------------

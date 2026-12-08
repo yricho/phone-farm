@@ -187,6 +187,18 @@ UI_EXPRESSION = r"""
     ),
   );
 
+  const actionSelect = document.getElementById("action-select");
+  actionSelect.value = "report";
+  actionSelect.dispatchEvent(new Event("change"));
+  const reportFields = {
+    option: [...actionSelect.options].some(
+      (option) => option.value === "report",
+    ),
+    reasonVisible: !document.getElementById("field-reason-wrap").hidden,
+    textHidden: document.getElementById("field-text-wrap").hidden,
+    reason: document.getElementById("field-reason").value,
+  };
+
   document.getElementById("accordion-setup").click();
   const remove = document.querySelector(".setup-remove");
   const pause = document.getElementById("log-pause");
@@ -237,6 +249,7 @@ UI_EXPRESSION = r"""
     ctaCount: document.querySelectorAll("button.btn").length,
     removeIcon: remove?.querySelector("use")?.getAttribute("href") || null,
     paused,
+    reportFields,
     maxOpen,
     closedOpen: states.closed.filter((item) => item.open).length,
     horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
@@ -374,6 +387,10 @@ class DashboardUiSmokeTests(unittest.TestCase):
         self.assertEqual(result["paused"]["pauseIcon"], "none")
         self.assertEqual(result["paused"]["playIcon"], "block")
         self.assertFalse(result["horizontalOverflow"])
+        self.assertTrue(result["reportFields"]["option"])
+        self.assertTrue(result["reportFields"]["reasonVisible"])
+        self.assertTrue(result["reportFields"]["textHidden"])
+        self.assertEqual(result["reportFields"]["reason"], "spam")
         self.assertEqual(result["v2View"]["view"], "v2")
         self.assertFalse(result["v2View"]["overflow"])
         self.assertEqual(result["console"]["view"], "v3")

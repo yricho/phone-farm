@@ -5,6 +5,7 @@
     follow: ["username"],
     post: ["text"],
     comment: ["url", "text"],
+    report: ["url", "reason"],
   };
 
   // Mirror of platforms/platform_catalog(); keeps the selector usable while
@@ -18,8 +19,9 @@
         follow: ["username"],
         post: ["text"],
         comment: ["url", "text"],
+        report: ["url", "reason"],
       },
-      notes: "Teks post didukung penuh.",
+      notes: "Teks post dan report postingan didukung.",
     },
     {
       key: "instagram",
@@ -132,6 +134,8 @@
     username: $("field-username"),
     urlWrap: $("field-url-wrap"),
     url: $("field-url"),
+    reasonWrap: $("field-reason-wrap"),
+    reason: $("field-reason"),
     textWrap: $("field-text-wrap"),
     textActions: $("field-text-actions"),
     textRandom: $("field-text-random"),
@@ -179,6 +183,7 @@
     limitLike: $("limit-like"),
     limitSave: $("limit-save"),
     limitReply: $("limit-reply"),
+    limitReport: $("limit-report"),
     limitsSave: $("limits-save"),
     limitsReset: $("limits-reset"),
     healthCheck: $("health-check"),
@@ -1833,6 +1838,7 @@
     els.limitLike.value = limits.like ?? 0;
     els.limitSave.value = limits.save ?? 0;
     els.limitReply.value = limits.reply ?? 0;
+    els.limitReport.value = limits.report ?? 0;
 
     const totals = data.totals || {};
     els.analyticsOk.textContent = String(totals.ok || 0);
@@ -1991,6 +1997,7 @@
     like: "Like post",
     save: "Save / bookmark post",
     reply: "Reply to post",
+    report: "Report post",
   };
 
   function allPlatforms() {
@@ -2070,6 +2077,9 @@
     if (action === "like" || action === "save") {
       return "Satu URL postingan per baris (maks 200 item).";
     }
+    if (action === "report") {
+      return "Format: https://post-url | alasan (default: spam; maks 200).";
+    }
     if (action === "post") {
       return "Satu teks post per baris (maks 200 item).";
     }
@@ -2088,6 +2098,7 @@
 
     els.usernameWrap.hidden = !singleField("username");
     els.urlWrap.hidden = !singleField("url");
+    els.reasonWrap.hidden = !singleField("reason");
     els.textWrap.hidden = !singleField("text");
     // Generate fills a post text; comments/replies need context of the post
     els.textActions.hidden = action !== "post";
@@ -2688,6 +2699,10 @@
         params.url = els.url.value.trim();
         params.text = els.text.value;
       }
+      if (action === "report") {
+        params.url = els.url.value.trim();
+        params.reason = els.reason.value;
+      }
       if (action === "like" || action === "save") {
         params.url = els.url.value.trim();
       }
@@ -2921,6 +2936,7 @@
       like: Number(els.limitLike.value || 0),
       save: Number(els.limitSave.value || 0),
       reply: Number(els.limitReply.value || 0),
+      report: Number(els.limitReport.value || 0),
     };
     els.limitsSave.disabled = true;
     els.automationHint.classList.remove("hint-error");

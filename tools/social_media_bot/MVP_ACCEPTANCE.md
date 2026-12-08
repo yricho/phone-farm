@@ -26,13 +26,13 @@ manual.
 
 Isi `PASS`/`FAIL`/`N/A`; catat versi aplikasi dan tipe HP.
 
-| Platform | Versi app | Connect | Follow | Post teks | Comment/Reply | Like | Save | Catatan |
-|---|---|---|---|---|---|---|---|---|
-| Facebook |  |  |  |  |  |  |  |  |
-| Instagram |  |  |  | N/A (media) |  |  |  |  |
-| Threads |  |  |  |  |  |  |  |  |
-| X |  |  |  |  |  |  |  |  |
-| TikTok |  |  |  | N/A (video) |  |  |  |  |
+| Platform | Versi app | Connect | Follow | Post teks | Comment/Reply | Like | Save | Report | Catatan |
+|---|---|---|---|---|---|---|---|---|---|
+| Facebook |  |  |  |  |  |  |  |  |  |
+| Instagram |  |  |  | N/A (media) |  |  |  | N/A |  |
+| Threads |  |  |  |  |  |  |  | N/A |  |
+| X |  |  |  |  |  |  |  | N/A |  |
+| TikTok |  |  |  | N/A (video) |  |  |  | N/A |  |
 
 ## Aturan eksekusi
 

@@ -820,6 +820,22 @@ class PlatformAdapter:
                 f"{self.label} reply_to_post({target_url!r}) failed: {exc}"
             ) from exc
 
+    def report_post(
+        self,
+        driver: Any,
+        url: str,
+        reason: str = "spam",
+        *,
+        delay_range: Sequence[float] = DEFAULT_DELAY_RANGE,
+        timeout: float = 20.0,
+        logger: Optional[logging.Logger] = None,
+    ) -> EngagementResult:
+        """Report a post. Only platforms with a dedicated flow implement this."""
+
+        raise PlatformActionNotSupported(
+            f"{self.label} does not support 'report'"
+        )
+
     # -- helpers -------------------------------------------------------
     def _activate(
         self, driver: Any, timeout: float, logger: logging.Logger

@@ -20,11 +20,13 @@ engagement, dashboard localhost/LAN internal**.
 ### P0.1 Acceptance test di device nyata
 
 **Kenapa:** test suite lulus, tetapi Appium test di-skip dan locator
-like/save/reply masih generik.
+like/save/reply masih generik. Flow **report** Facebook baru diuji dengan fake
+driver, belum di HP nyata.
 
 **Lingkup:**
 - Facebook, Instagram, Threads, X, TikTok.
-- Minimal: connect, buka app, follow, comment/reply, like, save.
+- Minimal: connect, buka app, follow, comment/reply, like, save, dan report
+  (Facebook).
 - Post teks untuk Facebook, Threads, X.
 - Catat versi aplikasi, tipe HP, dan hasil per aksi.
 

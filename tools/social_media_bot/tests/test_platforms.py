@@ -18,6 +18,7 @@ from models import (  # noqa: E402
     STATUS_LIKED,
     STATUS_POSTED,
     STATUS_REPLIED,
+    STATUS_REPORTED,
     STATUS_SAVED,
 )
 from platforms import default_platforms, platform_catalog  # noqa: E402
@@ -224,6 +225,8 @@ class PlatformRegistryTests(unittest.TestCase):
             sorted(catalog["x"]["actions"]),
             ["comment", "follow", "like", "post", "reply", "save"],
         )
+        self.assertIn("report", catalog["facebook"]["actions"])
+        self.assertNotIn("report", catalog["instagram"]["actions"])
         self.assertTrue(catalog["threads"]["notes"])
 
     def test_facebook_adapter_delegates_to_legacy_functions(self):
@@ -237,6 +240,24 @@ class PlatformRegistryTests(unittest.TestCase):
 
         self.assertEqual(result, "followed")
         legacy.assert_called_once()
+
+    def test_facebook_adapter_delegates_report_post(self):
+        adapter = facebook_adapter.FacebookPlatform()
+        sentinel = mock.Mock(status=STATUS_REPORTED)
+        with mock.patch.object(
+            facebook_adapter.facebook_actions,
+            "report_post",
+            return_value=sentinel,
+        ) as legacy:
+            result = adapter.report_post(
+                object(), "https://www.facebook.com/example/posts/1", "spam"
+            )
+
+        self.assertIs(result, sentinel)
+        legacy.assert_called_once()
+        args, kwargs = legacy.call_args
+        self.assertEqual(args[1], "https://www.facebook.com/example/posts/1")
+        self.assertEqual(args[2], "spam")
 
 
 class PlatformFlowTests(unittest.TestCase):

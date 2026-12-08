@@ -26,10 +26,13 @@ try:
     from .errors import FacebookAutomationError
     from .models import (
         STATUS_ALREADY_FOLLOWING,
+        STATUS_ALREADY_REPORTED,
         STATUS_COMMENTED,
         STATUS_FOLLOWED,
         STATUS_POSTED,
+        STATUS_REPORTED,
         CommentResult,
+        EngagementResult,
         FollowResult,
         PostResult,
     )
@@ -37,10 +40,13 @@ except ImportError:  # pragma: no cover - direct module execution
     from errors import FacebookAutomationError
     from models import (
         STATUS_ALREADY_FOLLOWING,
+        STATUS_ALREADY_REPORTED,
         STATUS_COMMENTED,
         STATUS_FOLLOWED,
         STATUS_POSTED,
+        STATUS_REPORTED,
         CommentResult,
+        EngagementResult,
         FollowResult,
         PostResult,
     )
@@ -57,6 +63,7 @@ __all__ = [
     "comment_on_post",
     "create_post",
     "follow_user",
+    "report_post",
 ]
 
 FACEBOOK_PACKAGE = "com.facebook.katana"
@@ -424,6 +431,186 @@ def comment_on_post(
         ) from exc
 
 
+def report_post(
+    driver: Any,
+    target_url: str,
+    reason: str = "spam",
+    *,
+    delay_range: Sequence[float] = DEFAULT_DELAY_RANGE,
+    timeout: float = 20.0,
+    package: str = FACEBOOK_PACKAGE,
+    logger: Optional[logging.Logger] = None,
+) -> EngagementResult:
+    """Open a Facebook post and report it to Facebook for *reason*.
+
+    The flow opens the post, taps its overflow menu, chooses **Report post** /
+    **Laporkan postingan**, picks the reason (English and Indonesian labels are
+    accepted), then presses the confirmation button until Facebook shows its
+    "thanks for reporting" screen. A post that is already reported is returned
+    as ``already_reported`` instead of failing.
+
+    Reporting is a destructive, account-level action. Facebook's report dialogs
+    differ between app versions and locales; verify the reason labels on the
+    devices before running this at scale.
+
+    A random pause (default **3-7 seconds**) separates every step.
+
+    Args:
+        driver: Connected Appium ``WebDriver``, e.g. ``bot.get_driver(udid)``.
+        target_url: Post URL, ``http(s)://...`` or an ``fb://`` deep link.
+        reason: Report reason key (``spam``, ``harassment``,
+            ``false_information``, ``scam``, ``hate_speech``, ``violence``,
+            ``nudity``, ``i_dont_like``, ...) or an exact on-screen label.
+        delay_range: ``(min, max)`` seconds between steps.
+        timeout: Seconds to wait for each UI element.
+        package: Facebook package name (``com.facebook.lite`` for Lite).
+        logger: Optional logger; defaults to a module-level logger.
+
+    Returns:
+        :class:`EngagementResult` with status ``"reported"`` or
+        ``"already_reported"`` and the confirmation label as ``button_text``.
+
+    Raises:
+        ValueError: *target_url*, *reason*, *delay_range* or *timeout* is
+            invalid.
+        FacebookAutomationError: The post menu/report form/reason could not be
+            opened, or Facebook never showed a confirmation.
+    """
+    url = _normalize_target_url(target_url)
+    reason_key, reason_labels = _normalize_report_reason(reason)
+    if timeout <= 0:
+        raise ValueError("timeout must be > 0")
+    low, high = _validate_delay_range(delay_range)
+    log = logger or logging.getLogger(__name__)
+
+    log.info("Facebook: reporting %s (reason=%s)", url, reason_key)
+    try:
+        log.info("Facebook: opening the post URL")
+        _open_url(driver, url, package, log)
+        _wait_for_foreground(driver, package, timeout, log)
+        _pause(low, high, log, "opening the post")
+
+        already = _find_displayed(driver, _report_already_locators())
+        if already is not None:
+            log.info("Facebook: the post is already reported")
+            return EngagementResult(
+                url, "report", STATUS_ALREADY_REPORTED, _element_text(already)
+            )
+
+        menu = _wait_for_any(
+            driver, _post_menu_locators(), timeout, "the post menu button"
+        )
+        if not _tap_element(driver, menu, log):
+            raise FacebookAutomationError(
+                "the post menu button was found but could not be tapped"
+            )
+        _pause(low, high, log, "opening the post menu")
+
+        entry = _wait_for_any(
+            driver,
+            _report_menu_locators(),
+            timeout,
+            "the Report post menu item",
+        )
+        if not _tap_element(driver, entry, log):
+            raise FacebookAutomationError(
+                "the Report post menu item could not be tapped"
+            )
+        _pause(low, high, log, "opening the report form")
+
+        # Some versions already confirm (or remember a previous report) as soon
+        # as the entry is tapped, before asking for a reason.
+        confirmation = _find_displayed(driver, _report_confirmation_locators())
+        if confirmation is not None:
+            return EngagementResult(
+                url, "report", STATUS_REPORTED, _element_text(confirmation)
+            )
+        already = _find_displayed(driver, _report_already_locators())
+        if already is not None:
+            return EngagementResult(
+                url, "report", STATUS_ALREADY_REPORTED, _element_text(already)
+            )
+
+        scope = _tap_optional(
+            driver,
+            _report_scope_locators(),
+            min(timeout, 5.0),
+            log,
+        )
+        if scope is not None:
+            _pause(low, high, log, "choosing where to report")
+
+        try:
+            reason_element = _wait_for_any(
+                driver,
+                _report_reason_locators(reason_labels),
+                timeout,
+                f"the report reason {reason_key!r}",
+            )
+        except FacebookAutomationError as exc:
+            raise FacebookAutomationError(
+                f"{exc}{_visible_label_suffix(driver)}"
+            ) from exc
+        if not _tap_element(driver, reason_element, log):
+            raise FacebookAutomationError(
+                f"the report reason {reason_key!r} could not be tapped"
+            )
+        _pause(low, high, log, "choosing the report reason")
+
+        status = ""
+        confirmation = None
+        for _step in range(5):
+            confirmation = _find_displayed(
+                driver, _report_confirmation_locators()
+            )
+            if confirmation is not None:
+                status = STATUS_REPORTED
+                break
+            already = _find_displayed(driver, _report_already_locators())
+            if already is not None:
+                confirmation = already
+                status = STATUS_ALREADY_REPORTED
+                break
+            button = _find_button(driver, _report_progress_locators())
+            if button is None:
+                break
+            if not _tap_element(driver, button, log):
+                break
+            _pause(low, high, log, "confirming the report")
+
+        if not status:
+            confirmation = _wait_for_any(
+                driver,
+                _report_confirmation_locators(),
+                min(timeout, 6.0),
+                "the report confirmation",
+                required=False,
+            )
+            if confirmation is not None:
+                status = STATUS_REPORTED
+
+        if not status:
+            already = _find_displayed(driver, _report_already_locators())
+            if already is not None:
+                confirmation = already
+                status = STATUS_ALREADY_REPORTED
+
+        if not status:
+            raise FacebookAutomationError(
+                "the report flow did not reach a confirmation screen"
+                + _visible_label_suffix(driver)
+            )
+
+        log.info("Facebook: report submitted (%s)", status)
+        return EngagementResult(url, "report", status, _element_text(confirmation))
+    except FacebookAutomationError:
+        raise
+    except Exception as exc:
+        raise FacebookAutomationError(
+            f"report_post({url!r}) failed on {package}: {exc}"
+        ) from exc
+
+
 # ----------------------------------------------------------------------
 # Argument and selector helpers
 # ----------------------------------------------------------------------
@@ -488,6 +675,48 @@ def _normalize_comment_text(comment_text: str) -> str:
     ):
         raise ValueError("comment_text contains unsupported control characters")
     return comment_text
+
+
+#: Canonical report reasons and the labels Facebook may show for them. The
+#: Indonesian variants cover the app in Bahasa Indonesia; unknown reasons can
+#: still be passed as an exact on-screen label.
+_REPORT_REASON_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "spam": ("Spam",),
+    "harassment": ("Harassment", "Pelecehan", "Perundungan", "Bullying"),
+    "false_information": (
+        "False information",
+        "Informasi palsu",
+        "Berita palsu",
+    ),
+    "scam": ("Scam", "Penipuan", "Fraud"),
+    "hate_speech": ("Hate speech", "Ujaran kebencian"),
+    "violence": ("Violence", "Kekerasan"),
+    "nudity": ("Nudity", "Ketelanjangan", "Konten seksual"),
+    "i_dont_like": (
+        "I don't like this",
+        "Saya tidak menyukai ini",
+        "Tidak menyukai",
+    ),
+}
+
+
+def _normalize_report_reason(reason: str) -> Tuple[str, Tuple[str, ...]]:
+    """Return ``(canonical_key_or_label, on-screen labels)`` for a report."""
+
+    if not isinstance(reason, str):
+        raise ValueError("reason must be a string")
+    value = reason.strip()
+    if not value:
+        raise ValueError("reason must not be empty")
+    if any(ord(character) < 32 for character in value):
+        raise ValueError("reason contains unsupported control characters")
+    key = value.lower().replace("-", " ").replace(" ", "_")
+    if key in _REPORT_REASON_ALIASES:
+        return key, _REPORT_REASON_ALIASES[key]
+    if len(value) > 80:
+        raise ValueError("reason must be at most 80 characters")
+    # Allow an exact label for reasons missing from the alias table.
+    return value, (value,)
 
 
 def _validate_delay_range(delay_range: Sequence[float]) -> Tuple[float, float]:
@@ -1379,6 +1608,13 @@ def _tap_element(driver: Any, element: Any, logger: logging.Logger) -> bool:
     return False
 
 
+def _visible_label_suffix(driver: Any, limit: int = 8) -> str:
+    """Short " (visible: ...)" suffix for timeout errors."""
+
+    labels = _visible_texts(driver, limit)
+    return f" (visible: {' | '.join(labels)})" if labels else ""
+
+
 def _visible_texts(driver: Any, limit: int = 8) -> List[str]:
     """Return the first labelled nodes of the current page source.
 
@@ -1823,6 +2059,32 @@ def _exact_label_locators(labels: Sequence[str]) -> List[Locator]:
     return locators
 
 
+def _contains_label_locators(labels: Sequence[str]) -> List[Locator]:
+    """Locators that match *labels* as a substring (notifications/statuses)."""
+
+    locators: List[Locator] = []
+    conditions: List[str] = []
+    for label in labels:
+        escaped = _escape_uiautomator(label)
+        locators.append(
+            (
+                BY_ANDROID_UIAUTOMATOR,
+                f'new UiSelector().textContains("{escaped}")',
+            )
+        )
+        locators.append(
+            (
+                BY_ANDROID_UIAUTOMATOR,
+                f'new UiSelector().descriptionContains("{escaped}")',
+            )
+        )
+        literal = _xpath_literal(label)
+        conditions.append(f"contains(@text, {literal})")
+        conditions.append(f"contains(@content-desc, {literal})")
+    locators.append((BY_XPATH, "//*[" + " or ".join(conditions) + "]"))
+    return locators
+
+
 def _is_header_action(driver: Any, element: Any) -> bool:
     """True when *element* is an icon-sized control of the top app bar.
 
@@ -2158,3 +2420,85 @@ def _send_button_locators() -> List[Locator]:
         (BY_ACCESSIBILITY_ID, "Send"),
         (BY_ACCESSIBILITY_ID, "Kirim"),
     ]
+
+
+def _post_menu_locators() -> List[Locator]:
+    """Overflow (three-dot) button of the opened post."""
+
+    return _exact_label_locators(
+        ("More options", "Opsi lainnya", "Lainnya", "More")
+    ) + _contains_label_locators(("More options", "Opsi lainnya"))
+
+
+def _report_menu_locators() -> List[Locator]:
+    """The "Report post"/"Laporkan postingan" entry in the overflow menu."""
+
+    return _exact_label_locators(
+        ("Report post", "Laporkan postingan", "Report post to Facebook")
+    )
+
+
+def _report_scope_locators() -> List[Locator]:
+    """Intermediate "Report to Facebook"/"Report to admin" choice."""
+
+    return _exact_label_locators(
+        (
+            "Report to Facebook",
+            "Laporkan ke Facebook",
+            "Report to admin",
+            "Laporkan ke admin",
+        )
+    )
+
+
+def _report_reason_locators(labels: Sequence[str]) -> List[Locator]:
+    """Reason options on the "Why are you reporting this post?" screen."""
+
+    return _exact_label_locators(labels) + _contains_label_locators(labels)
+
+
+def _report_progress_locators() -> List[Locator]:
+    """Buttons that advance/submit the report flow after a reason is picked."""
+
+    return _exact_label_locators(
+        (
+            "Submit",
+            "Kirim",
+            "Send",
+            "Done",
+            "Selesai",
+            "Next",
+            "Berikutnya",
+            "Continue",
+            "Lanjutkan",
+        )
+    )
+
+
+def _report_confirmation_locators() -> List[Locator]:
+    """Facebook's "thanks for reporting" confirmation."""
+
+    return _contains_label_locators(
+        (
+            "Thanks for reporting",
+            "Thank you for reporting",
+            "We've received your report",
+            "Report sent",
+            "Terima kasih telah melaporkan",
+            "Laporan terkirim",
+            "Laporan Anda telah dikirim",
+        )
+    )
+
+
+def _report_already_locators() -> List[Locator]:
+    """Marks shown when the account already reported this post."""
+
+    return _contains_label_locators(
+        (
+            "You reported this post",
+            "You've reported this post",
+            "Anda telah melaporkan postingan ini",
+            "Anda sudah melaporkan",
+        )
+    )

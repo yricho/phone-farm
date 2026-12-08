@@ -55,6 +55,7 @@ try:  # Support both package and direct-module execution.
         comment_on_post,
         create_post,
         follow_user,
+        report_post,
     )
     from .platforms import (
         FacebookPlatform,
@@ -84,6 +85,7 @@ except ImportError:  # pragma: no cover - depends on how the module is loaded
         comment_on_post,
         create_post,
         follow_user,
+        report_post,
     )
     from platforms import (  # type: ignore[no-redef]
         FacebookPlatform,
@@ -132,6 +134,7 @@ __all__ = [
     "follow_user",
     "load_rack",
     "platform_catalog",
+    "report_post",
 ]
 
 Driver = Any

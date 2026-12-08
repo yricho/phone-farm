@@ -605,6 +605,21 @@
                          placeholder="https://www.facebook.com/... atau fb://post/123">
                 </div>
 
+                <div id="field-reason-wrap" class="field" hidden>
+                  <label for="field-reason">Reason</label>
+                  <select id="field-reason">
+                    <option value="spam">Spam</option>
+                    <option value="harassment">Harassment / bullying</option>
+                    <option value="false_information">False information</option>
+                    <option value="scam">Scam / fraud</option>
+                    <option value="hate_speech">Hate speech</option>
+                    <option value="violence">Violence</option>
+                    <option value="nudity">Nudity / sexual content</option>
+                    <option value="i_dont_like">I don't like this</option>
+                  </select>
+                  <p class="hint">Alasan yang dipilih harus tersedia di layar report Facebook HP tersebut.</p>
+                </div>
+
                 <div id="field-text-wrap" class="field">
                   <label for="field-text" id="field-text-label">Text</label>
                   <textarea id="field-text" rows="4" placeholder="Tulis teks…"></textarea>
@@ -723,6 +738,9 @@
                   </label>
                   <label for="limit-reply">Reply
                     <input id="limit-reply" type="number" min="0" max="10000">
+                  </label>
+                  <label for="limit-report">Report
+                    <input id="limit-report" type="number" min="0" max="10000">
                   </label>
                 </div>
                 <div class="setup-toolbar">

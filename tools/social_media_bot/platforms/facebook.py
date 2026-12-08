@@ -29,8 +29,9 @@ class FacebookPlatform(PlatformAdapter):
             "like": ("url",),
             "save": ("url",),
             "reply": ("url", "text"),
+            "report": ("url", "reason"),
         },
-        notes="Teks post didukung penuh.",
+        notes="Teks post dan report postingan didukung.",
     )
 
     def follow_user(self, driver: Any, username: str, **kwargs: Any) -> Any:
@@ -43,3 +44,8 @@ class FacebookPlatform(PlatformAdapter):
         self, driver: Any, url: str, text: str, **kwargs: Any
     ) -> Any:
         return facebook_actions.comment_on_post(driver, url, text, **kwargs)
+
+    def report_post(
+        self, driver: Any, url: str, reason: str = "spam", **kwargs: Any
+    ) -> Any:
+        return facebook_actions.report_post(driver, url, reason, **kwargs)

@@ -21,6 +21,7 @@ from facebook import (  # noqa: E402
     comment_on_post,
     create_post,
     follow_user,
+    report_post,
 )
 
 
@@ -1587,6 +1588,173 @@ class CommentOnPostTests(unittest.TestCase):
         for call in uniform.call_args_list:
             self.assertEqual(call, mock.call(3.0, 7.0))
         self.assertGreaterEqual(self.sleep.call_args_list.count(mock.call(5.0)), 3)
+
+
+class ReportPostTests(unittest.TestCase):
+    URL = "https://www.facebook.com/example/posts/123"
+
+    def setUp(self):
+        sleep_patcher = mock.patch.object(facebook.time, "sleep")
+        self.sleep = sleep_patcher.start()
+        self.addCleanup(sleep_patcher.stop)
+
+    def test_report_post_happy_path(self):
+        confirmation = FakeElement(text="Thanks for reporting", displayed=False)
+        submit = RevealOnClickElement(
+            confirmation,
+            text="Submit",
+            content_desc="Submit",
+            class_name="android.widget.Button",
+            displayed=False,
+            element_id="submit-node",
+        )
+        reason = RevealOnClickElement(
+            submit, text="Spam", displayed=False, element_id="reason-node"
+        )
+        entry = RevealOnClickElement(
+            reason, text="Report post", displayed=False, element_id="report-entry"
+        )
+        menu = RevealOnClickElement(
+            entry,
+            content_desc="More options",
+            class_name="android.widget.ImageButton",
+            element_id="post-menu",
+        )
+        driver = FakeDriver([menu, entry, reason, submit, confirmation])
+
+        result = report_post(driver, self.URL, "spam", timeout=0.1)
+
+        self.assertEqual(result.action, "report")
+        self.assertEqual(result.status, facebook.STATUS_REPORTED)
+        self.assertTrue(result.done)
+        self.assertEqual(result.button_text, "Thanks for reporting")
+        self.assertEqual(menu.clicked, 1)
+        self.assertEqual(entry.clicked, 1)
+        self.assertEqual(reason.clicked, 1)
+        self.assertEqual(submit.clicked, 1)
+
+    def test_report_post_accepts_indonesian_labels(self):
+        confirmation = FakeElement(text="Terima kasih telah melaporkan", displayed=False)
+        submit = RevealOnClickElement(
+            confirmation,
+            text="Kirim",
+            content_desc="Kirim",
+            class_name="android.widget.Button",
+            displayed=False,
+        )
+        reason = RevealOnClickElement(submit, text="Spam", displayed=False)
+        entry = RevealOnClickElement(
+            reason, text="Laporkan postingan", displayed=False
+        )
+        menu = RevealOnClickElement(
+            entry,
+            content_desc="Opsi lainnya",
+            class_name="android.widget.ImageButton",
+        )
+        driver = FakeDriver([menu, entry, reason, submit, confirmation])
+
+        result = report_post(driver, self.URL, "spam", timeout=0.1)
+
+        self.assertEqual(result.status, facebook.STATUS_REPORTED)
+        self.assertEqual(result.button_text, "Terima kasih telah melaporkan")
+
+    def test_report_post_returns_already_reported(self):
+        already = FakeElement(text="You reported this post")
+        driver = FakeDriver([already])
+
+        result = report_post(driver, self.URL, "spam", timeout=0.1)
+
+        self.assertEqual(result.status, facebook.STATUS_ALREADY_REPORTED)
+        self.assertTrue(result.done)
+        self.assertEqual(result.button_text, "You reported this post")
+
+    def test_report_post_opens_the_report_scope_when_asked(self):
+        confirmation = FakeElement(text="Thanks for reporting", displayed=False)
+        submit = RevealOnClickElement(
+            confirmation,
+            text="Submit",
+            class_name="android.widget.Button",
+            displayed=False,
+        )
+        reason = RevealOnClickElement(submit, text="Spam", displayed=False)
+        scope = RevealOnClickElement(
+            reason, text="Report to Facebook", displayed=False
+        )
+        entry = RevealOnClickElement(
+            scope, text="Report post", displayed=False
+        )
+        menu = RevealOnClickElement(entry, content_desc="More options")
+        driver = FakeDriver([menu, entry, scope, reason, submit, confirmation])
+
+        result = report_post(driver, self.URL, "spam", timeout=0.1)
+
+        self.assertEqual(result.status, facebook.STATUS_REPORTED)
+        self.assertEqual(scope.clicked, 1)
+
+    def test_report_post_raises_when_the_post_menu_is_missing(self):
+        driver = FakeDriver([])
+
+        with self.assertRaises(FacebookAutomationError) as ctx:
+            report_post(driver, self.URL, "spam", timeout=0.05)
+
+        self.assertIn("post menu", str(ctx.exception))
+
+    def test_report_post_raises_when_the_reason_is_missing(self):
+        reason = FakeElement(text="Harassment", displayed=False)
+        entry = RevealOnClickElement(reason, text="Report post", displayed=False)
+        menu = RevealOnClickElement(entry, content_desc="More options")
+        driver = FakeDriver([menu, entry, reason])
+
+        with self.assertRaises(FacebookAutomationError) as ctx:
+            report_post(driver, self.URL, "spam", timeout=0.05)
+
+        self.assertIn("report reason 'spam'", str(ctx.exception))
+
+    def test_report_post_raises_without_confirmation(self):
+        submit = FakeElement(
+            text="Submit",
+            class_name="android.widget.Button",
+            displayed=False,
+        )
+        reason = RevealOnClickElement(submit, text="Spam", displayed=False)
+        entry = RevealOnClickElement(reason, text="Report post", displayed=False)
+        menu = RevealOnClickElement(entry, content_desc="More options")
+        driver = FakeDriver([menu, entry, reason, submit])
+
+        with self.assertRaises(FacebookAutomationError) as ctx:
+            report_post(driver, self.URL, "spam", timeout=0.05)
+
+        self.assertIn("did not reach a confirmation", str(ctx.exception))
+
+    def test_report_post_validates_arguments(self):
+        driver = FakeDriver([])
+        for reason in ("", "   "):
+            with self.subTest(reason=reason):
+                with self.assertRaises(ValueError):
+                    report_post(driver, self.URL, reason)
+        with self.assertRaises(ValueError):
+            report_post(driver, self.URL, "x" * 81)
+        with self.assertRaises(ValueError):
+            report_post(driver, "bukan-url", "spam")
+        with self.assertRaises(ValueError):
+            report_post(driver, self.URL, "spam", timeout=0)
+
+    def test_report_post_accepts_a_custom_reason_label(self):
+        confirmation = FakeElement(text="Thanks for reporting", displayed=False)
+        submit = RevealOnClickElement(
+            confirmation, text="Submit", class_name="android.widget.Button",
+            displayed=False,
+        )
+        reason = RevealOnClickElement(
+            submit, text="Something else", displayed=False
+        )
+        entry = RevealOnClickElement(reason, text="Report post", displayed=False)
+        menu = RevealOnClickElement(entry, content_desc="More options")
+        driver = FakeDriver([menu, entry, reason, submit, confirmation])
+
+        result = report_post(driver, self.URL, "Something else", timeout=0.1)
+
+        self.assertEqual(result.status, facebook.STATUS_REPORTED)
 
 
 if __name__ == "__main__":
