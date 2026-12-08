@@ -634,8 +634,10 @@ AppCompat/custom), tombol **Comment/Komentari**, placeholder
 **“Write a comment”/“Tulis komentar”**, lalu sebagai upaya terakhir men-tap bar
 komentar di bagian bawah layar (dipakai video fullscreen/Reels yang komposernya
 tidak terekspos sebagai tombol). Setelah editor terbuka, teks dikirim lewat
-tombol **Send/Kirim**, **ikon kirim (paper plane) di kanan kolom komentar**,
-IME “send”, atau Enter.
+tombol **Send/Kirim** (termasuk ikon paper-plane yang punya label tersebut),
+lalu **Enter**, lalu IME “send”. Setelah setiap percobaan bot memeriksa apakah
+teks sudah hilang dari editor; kalau masih ada, ia tidak menganggap sukses dan
+melempar error berisi UI dump.
 
 Contoh:
 

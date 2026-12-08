@@ -436,6 +436,12 @@ def _submit_post_comment(
     _pause(low, high, log, f"typing the {action}")
 
     button_text = _submit_comment(driver, editor, log)
+    if not button_text:
+        raise FacebookAutomationError(
+            "the comment text was typed but not sent "
+            "(Enter/IME did not clear the composer)"
+            + _visible_label_suffix(driver)
+        )
     _pause(low, high, log, f"sending the {action}")
     return button_text
 
@@ -1885,36 +1891,6 @@ def _tap_ratio(
     return _tap_point(driver, x, y, logger)
 
 
-def _tap_send_icon(
-    driver: Any, editor: Any, logger: logging.Logger
-) -> bool:
-    """Tap the blue send icon at the right end of the composer input row."""
-
-    get_size = getattr(driver, "get_window_size", None)
-    if not callable(get_size):
-        return False
-    try:
-        size = get_size()
-        width = int(size.get("width", 0))
-        height = int(size.get("height", 0))
-        location = editor.location
-        element_size = editor.size
-        center_y = int(location["y"] + element_size["height"] / 2)
-        right = int(location["x"] + element_size["width"])
-    except Exception:
-        return False
-    if width <= 0 or height <= 0:
-        return False
-    if center_y <= 0 or element_size["width"] <= 0:
-        # Unknown geometry: never tap the top of the screen blindly.
-        return False
-    x = int(width * 0.93)
-    if x <= right:
-        # The input row is wider than usual; keep the tap just right of it.
-        x = min(width - 2, right + max(16, int(width * 0.03)))
-    return _tap_point(driver, x, max(0, min(height - 1, center_y)), logger)
-
-
 def _tap_element(driver: Any, element: Any, logger: logging.Logger) -> bool:
     """Tap *element*, falling back to a centre-of-bounds gesture."""
 
@@ -2210,36 +2186,59 @@ def _wait_for_post_button(
     )
 
 
-def _submit_comment(
-    driver: Any, editor: Any, logger: logging.Logger
-) -> str:
+def _comment_sent(driver: Any, editor: Any, logger: logging.Logger) -> bool:
+    """True when the composer closed or its text was cleared after sending."""
+
+    try:
+        time.sleep(0.5)
+    except Exception:
+        pass
+    try:
+        if not editor.is_displayed():
+            return True
+        text = editor.get_attribute("text") or ""
+        return not text.strip()
+    except Exception:
+        # A stale element means the composer screen went away.
+        logger.debug("Facebook: editor is no longer readable", exc_info=True)
+        return True
+
+
+def _submit_comment(driver: Any, editor: Any, logger: logging.Logger) -> str:
+    """Send the typed comment and verify that it left the composer.
+
+    Returns the method used, or ``""`` when the text is still sitting in the
+    editor. The caller then raises instead of reporting a false success.
+    """
+
     button = _find_displayed(driver, _send_button_locators())
     if button is not None and _tap_element(driver, button, logger):
         logger.info("Facebook: tapped the send button (%s)", _element_text(button))
         return _element_text(button)
 
-    # The full-screen comment composer uses a blue paper-plane icon at the
-    # right of the input row; some builds do not expose it with a Send label.
-    # Prefer it over the IME action because the keyboard's return key may only
-    # insert a newline instead of sending.
-    logger.info("Facebook: tapping the send icon")
-    if _tap_send_icon(driver, editor, logger):
-        logger.info("Facebook: tapped the send icon")
-        return "SEND_ICON"
+    # On the inline video/photo comment bar the keyboard's enter key sends the
+    # comment; the right side of that bar is the reaction/smiley area, so a
+    # blind tap there must be avoided.
+    driver.press_keycode(KEYCODE_ENTER)
+    if _comment_sent(driver, editor, logger):
+        logger.info("Facebook: comment sent with Enter")
+        return "ENTER"
 
     execute = getattr(driver, "execute_script", None)
     if callable(execute):
         try:
             execute("mobile: performEditorAction", {"action": "send"})
-            return "IME_SEND"
         except Exception:
             logger.debug(
-                "mobile: performEditorAction failed; pressing Enter",
-                exc_info=True,
+                "mobile: performEditorAction failed", exc_info=True
             )
+        else:
+            if _comment_sent(driver, editor, logger):
+                logger.info("Facebook: comment sent with the IME action")
+                return "IME_SEND"
 
-    driver.press_keycode(KEYCODE_ENTER)
-    return "ENTER"
+    logger.warning("Facebook: the comment text is still in the editor")
+    return ""
 
 
 def _tap_optional(

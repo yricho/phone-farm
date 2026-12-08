@@ -1472,66 +1472,51 @@ class CommentOnPostTests(unittest.TestCase):
         self.assertEqual(result.button_text, "Kirim")
         self.assertEqual(refs["send_button"].clicked, 1)
 
-    def test_comment_falls_back_to_ime_send_action(self):
-        class NoWindowDriver(FakeDriver):
-            def get_window_size(self):
-                raise RuntimeError("no window size")
-
+    def test_comment_sends_with_enter(self):
         elements, refs = build_comment_elements(with_send_button=False)
-        driver = NoWindowDriver(elements)
 
+        class EnterDriver(FakeDriver):
+            def press_keycode(self, keycode):
+                super().press_keycode(keycode)
+                if keycode == 66:
+                    refs["editor"].text = ""
+
+        driver = EnterDriver(elements)
         result = comment_on_post(driver, self.URL, "Halo")
 
         self.assertTrue(result.commented)
-        self.assertEqual(result.button_text, "IME_SEND")
-        self.assertEqual(refs["editor"].text, "Halo")
-        self.assertIn(
-            ("mobile: performEditorAction", {"action": "send"}),
-            driver.scripts,
-        )
-
-    def test_comment_falls_back_to_the_send_icon_before_enter(self):
-        class NoImeDriver(FakeDriver):
-            def execute_script(self, script, args=None):
-                if script == "mobile: performEditorAction":
-                    raise RuntimeError("ime action unsupported")
-                return super().execute_script(script, args)
-
-        elements, refs = build_comment_elements(with_send_button=False)
-        refs["editor"].location = {"x": 80, "y": 1000}
-        refs["editor"].size = {"width": 850, "height": 120}
-        driver = NoImeDriver(elements)
-
-        result = comment_on_post(driver, self.URL, "Halo")
-
-        self.assertEqual(result.button_text, "SEND_ICON")
-        self.assertIn(
-            ("mobile: clickGesture", {"x": 1004, "y": 1060}),
-            driver.scripts,
-        )
-        self.assertEqual(driver.keycodes, [])
-        self.assertNotIn(
-            ("mobile: performEditorAction", {"action": "send"}),
-            driver.scripts,
-        )
-
-    def test_comment_falls_back_to_enter_when_ime_and_gestures_fail(self):
-        class NoImeNoWindowDriver(FakeDriver):
-            def execute_script(self, script, args=None):
-                if script == "mobile: performEditorAction":
-                    raise RuntimeError("ime action unsupported")
-                return super().execute_script(script, args)
-
-            def get_window_size(self):
-                raise RuntimeError("no window size")
-
-        elements, refs = build_comment_elements(with_send_button=False)
-        driver = NoImeNoWindowDriver(elements)
-
-        result = comment_on_post(driver, self.URL, "Halo")
-
         self.assertEqual(result.button_text, "ENTER")
         self.assertEqual(driver.keycodes, [66])
+        self.assertEqual(refs["editor"].text, "")
+
+    def test_comment_falls_back_to_ime_when_enter_does_not_send(self):
+        elements, refs = build_comment_elements(with_send_button=False)
+
+        class ImeDriver(FakeDriver):
+            def execute_script(self, script, args=None):
+                if script == "mobile: performEditorAction":
+                    refs["editor"].text = ""
+                return super().execute_script(script, args)
+
+        driver = ImeDriver(elements)
+        result = comment_on_post(driver, self.URL, "Halo")
+
+        self.assertEqual(result.button_text, "IME_SEND")
+        self.assertEqual(driver.keycodes, [66])
+        self.assertIn(
+            ("mobile: performEditorAction", {"action": "send"}),
+            driver.scripts,
+        )
+        self.assertEqual(refs["editor"].text, "")
+
+    def test_comment_raises_when_nothing_sends(self):
+        elements, refs = build_comment_elements(with_send_button=False)
+        driver = FakeDriver(elements)
+
+        with self.assertRaises(FacebookAutomationError) as ctx:
+            comment_on_post(driver, self.URL, "Halo")
+
+        self.assertIn("not sent", str(ctx.exception))
         self.assertEqual(refs["editor"].text, "Halo")
 
     def test_comment_preserves_multiline_text(self):
