@@ -378,26 +378,53 @@ def _submit_post_comment(
     if editor is None:
         editor = _open_comment_prompt(driver, timeout, low, high, log)
     if editor is None:
-        comment_button = _wait_for_any(
-            driver, _comment_button_locators(), timeout, "the comment button"
-        )
-        if not _tap_element(driver, comment_button, log):
-            # Some photo/video action bars expose a plain label instead of a
-            # clickable button; a coordinate tap handles those.
-            comment_button.click()
-        _pause(low, high, log, "opening the comment box")
-        editor = _wait_for_any(
-            driver,
-            _comment_editor_locators(),
-            timeout,
-            "the comment editor",
-            required=False,
-        )
-        if editor is None:
-            editor = _open_comment_prompt(driver, timeout, low, high, log)
+        try:
+            comment_button = _wait_for_any(
+                driver,
+                _comment_button_locators(),
+                timeout,
+                "the comment button",
+            )
+        except FacebookAutomationError:
+            comment_button = None
+        if comment_button is not None:
+            if not _tap_element(driver, comment_button, log):
+                # Some photo/video action bars expose a plain label instead of
+                # a clickable button; a coordinate tap handles those.
+                comment_button.click()
+            _pause(low, high, log, "opening the comment box")
+            editor = _wait_for_any(
+                driver,
+                _comment_editor_locators(),
+                timeout,
+                "the comment editor",
+                required=False,
+            )
+            if editor is None:
+                editor = _open_comment_prompt(driver, timeout, low, high, log)
+    if editor is None:
+        # Fullscreen videos/reels keep the composer as a bottom bar that some
+        # Facebook builds do not expose as a button or placeholder. One tap at
+        # the bottom centre usually opens it; this is the last resort. Skip it
+        # when a bottom navigation bar is visible (the tap would switch tabs).
+        if (
+            _find_displayed(driver, _home_tab_locators()) is None
+            and _tap_ratio(driver, 0.5, 0.93, log)
+        ):
+            _pause(low, high, log, "opening the comment bar")
+            editor = _wait_for_any(
+                driver,
+                _comment_editor_locators(),
+                min(timeout, 10.0),
+                "the comment editor",
+                required=False,
+            )
+            if editor is None:
+                editor = _open_comment_prompt(driver, timeout, low, high, log)
     if editor is None:
         raise FacebookAutomationError(
-            "the comment editor did not appear (is the post visible?)"
+            "the comment button/editor did not appear (is the post visible?)"
+            + _visible_label_suffix(driver)
         )
 
     editor.click()
@@ -424,13 +451,33 @@ def _open_comment_prompt(
         return None
     _tap_element(driver, prompt, log)
     _pause(low, high, log, "opening the comment editor")
-    return _wait_for_any(
+    editor = _wait_for_any(
         driver,
         _comment_editor_locators(),
         min(timeout, 10.0),
         "the comment editor",
         required=False,
     )
+    if editor is not None:
+        return editor
+    # The field may be focused without being reported as displayed yet.
+    switch_to = getattr(driver, "switch_to", None)
+    if switch_to is not None:
+        try:
+            active = switch_to.active_element
+        except Exception:
+            active = None
+        if active is not None:
+            try:
+                class_name = (active.get_attribute("class") or "").lower()
+            except Exception:
+                class_name = ""
+            if "edittext" in class_name:
+                return active
+    # A few builds keep the placeholder itself focused and editable (custom
+    # Compose/React views); letting send_keys target it is the last chance
+    # before the caller falls back to the comment button.
+    return prompt
 
 
 def comment_on_post(
@@ -566,7 +613,10 @@ def reply_to_post(
         )
         log.info("Facebook: reply sent")
         return EngagementResult(url, "reply", STATUS_REPLIED, button_text)
-    except FacebookAutomationError:
+    except FacebookAutomationError as exc:
+        artifacts = _capture_failure_artifacts(driver, "reply", log)
+        if artifacts:
+            raise FacebookAutomationError(f"{exc} ({artifacts})") from exc
         raise
     except Exception as exc:
         raise FacebookAutomationError(
@@ -1716,6 +1766,41 @@ def _active_editor(driver: Any, expected: Any = None) -> Any:
     return None
 
 
+def _tap_ratio(
+    driver: Any, x_ratio: float, y_ratio: float, logger: logging.Logger
+) -> bool:
+    """Tap a window-relative point; used when a bar is not in the hierarchy."""
+
+    get_size = getattr(driver, "get_window_size", None)
+    if not callable(get_size):
+        return False
+    try:
+        size = get_size()
+        width = int(size.get("width", 0))
+        height = int(size.get("height", 0))
+    except Exception:
+        return False
+    if width <= 0 or height <= 0:
+        return False
+    x = int(width * max(0.0, min(1.0, x_ratio)))
+    y = int(height * max(0.0, min(1.0, y_ratio)))
+    execute = getattr(driver, "execute_script", None)
+    if callable(execute):
+        try:
+            execute("mobile: clickGesture", {"x": x, "y": y})
+            return True
+        except Exception:
+            logger.debug("mobile: clickGesture failed", exc_info=True)
+    tap = getattr(driver, "tap", None)
+    if callable(tap):
+        try:
+            tap([(x, y)])
+            return True
+        except Exception:
+            logger.debug("driver.tap failed", exc_info=True)
+    return False
+
+
 def _tap_element(driver: Any, element: Any, logger: logging.Logger) -> bool:
     """Tap *element*, falling back to a centre-of-bounds gesture."""
 
@@ -2581,7 +2666,15 @@ def _comment_prompt_locators() -> List[Locator]:
 def _comment_editor_locators() -> List[Locator]:
     return [
         (BY_CLASS_NAME, "android.widget.EditText"),
+        (BY_CLASS_NAME, "androidx.appcompat.widget.AppCompatEditText"),
         (BY_XPATH, "//android.widget.EditText"),
+        # Facebook 500+ uses AppCompat/custom EditText subclasses whose class
+        # name is not exactly android.widget.EditText (e.g. FbEditText).
+        (BY_XPATH, "//*[contains(@class, 'EditText')]"),
+        (
+            BY_ANDROID_UIAUTOMATOR,
+            'new UiSelector().classNameMatches(".*EditText.*")',
+        ),
     ]
 
 

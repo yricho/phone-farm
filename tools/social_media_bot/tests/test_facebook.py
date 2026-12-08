@@ -1681,6 +1681,78 @@ class ReplyPostTests(unittest.TestCase):
         self.assertEqual(editor.text, "Halo foto")
         self.assertEqual(send.clicked, 1)
 
+    def test_reply_uses_an_appcompat_edittext(self):
+        editor = FakeElement(
+            class_name="androidx.appcompat.widget.AppCompatEditText",
+            displayed=False,
+        )
+        prompt = RevealOnClickElement(editor, text="Write a comment…")
+        send = FakeElement(
+            text="Send",
+            content_desc="Send",
+            class_name="android.widget.Button",
+        )
+        driver = FakeDriver([prompt, editor, send])
+
+        result = reply_to_post(
+            driver, self.VIDEO_URL, "Halo appcompat", delay_range=(0, 0), timeout=0.1
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_REPLIED)
+        self.assertEqual(editor.text, "Halo appcompat")
+        self.assertEqual(send.clicked, 1)
+
+    def test_reply_taps_the_bottom_comment_bar_as_a_last_resort(self):
+        editor = FakeElement(
+            class_name="android.widget.EditText", displayed=False
+        )
+        send = FakeElement(
+            text="Send",
+            content_desc="Send",
+            class_name="android.widget.Button",
+        )
+
+        class RevealAtBottom(FakeDriver):
+            def execute_script(self, script, args=None):
+                super().execute_script(script, args)
+                if script == "mobile: clickGesture" and (args or {}).get("y") == 2232:
+                    editor.displayed = True
+                return None
+
+        driver = RevealAtBottom([editor, send])
+
+        result = reply_to_post(
+            driver, self.VIDEO_URL, "Halo bawah", delay_range=(0, 0), timeout=0.05
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_REPLIED)
+        self.assertEqual(editor.text, "Halo bawah")
+        self.assertTrue(
+            any(
+                script == "mobile: clickGesture"
+                and (args or {}).get("x") == 540
+                and (args or {}).get("y") == 2232
+                for script, args in driver.scripts
+            )
+        )
+
+    def test_reply_uses_the_focused_prompt_when_no_edittext_appears(self):
+        prompt = FakeElement(text="Write a comment…")
+        send = FakeElement(
+            text="Send",
+            content_desc="Send",
+            class_name="android.widget.Button",
+        )
+        driver = FakeDriver([prompt, send])
+
+        result = reply_to_post(
+            driver, self.PHOTO_URL, "Halo prompt", delay_range=(0, 0), timeout=0.05
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_REPLIED)
+        self.assertEqual(prompt.text, "Halo prompt")
+        self.assertEqual(send.clicked, 1)
+
     def test_reply_opens_the_comment_box_when_the_editor_is_hidden(self):
         elements, refs = build_comment_elements(editor_visible=False)
         driver = FakeDriver(elements)

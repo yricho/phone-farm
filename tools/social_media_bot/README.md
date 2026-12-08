@@ -629,11 +629,12 @@ URL yang didukung sama seperti komentar:
 - reel: `/reel/<id>/`;
 - deep link `fb://...`.
 
-Alur akan mencoba tombol **Comment/Komentari** atau placeholder
-**“Write a comment”/“Tulis komentar”** terlebih dahulu, baru mengetik dan
-mengirim lewat **Send/Kirim**, IME “send”, atau tombol Enter. Ini membuat foto
-dan video yang composer-nya baru muncul setelah placeholder di-tap tetap bisa
-dibalas.
+Alur akan mencoba editor (`EditText` bawaan maupun subclass
+AppCompat/custom), tombol **Comment/Komentari**, placeholder
+**“Write a comment”/“Tulis komentar”**, lalu sebagai upaya terakhir men-tap bar
+komentar di bagian bawah layar (dipakai video fullscreen/Reels yang komposernya
+tidak terekspos sebagai tombol). Setelah editor terbuka, teks dikirim lewat
+**Send/Kirim**, IME “send”, atau Enter.
 
 Contoh:
 
@@ -654,6 +655,8 @@ Catatan:
   yang tidak punya izin komentar tetap akan gagal dengan pesan error yang jelas.
 - Jika tombol/placeholder komentar berbeda di versi Facebook tertentu, sesuaikan
   `_comment_button_locators()` / `_comment_prompt_locators()` pada `facebook.py`.
+- Saat reply gagal, pesan error menyertakan label yang terlihat dan path
+  **UI dump** (XML + screenshot); kirim file XML itu untuk analisis locator.
 - Locator komentar dan reply dipakai bersama, jadi perbaikan satu jenis
   postingan ikut membantu yang lain.
 
