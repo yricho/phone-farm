@@ -375,8 +375,21 @@ def _submit_post_comment(
     _pause(low, high, log, "opening the post")
 
     editor = _find_displayed(driver, _comment_editor_locators())
+    if editor is not None:
+        # The feed/photo/video bar can itself be an EditText: clicking it opens
+        # the full-screen composer, so the handle found here becomes stale.
+        # Re-resolve the editor after the tap before typing.
+        editor = _focus_comment_editor(
+            driver, editor, timeout, low, high, log
+        )
     if editor is None:
         editor = _open_comment_prompt(driver, timeout, low, high, log)
+    if editor is None:
+        # Fullscreen videos/reels have no Comment button and no bottom
+        # navigation; tap the comment bar early instead of waiting 20s.
+        editor = _tap_bottom_comment_bar(
+            driver, timeout, low, high, log
+        )
     if editor is None:
         try:
             comment_button = _wait_for_any(
@@ -403,24 +416,10 @@ def _submit_post_comment(
             if editor is None:
                 editor = _open_comment_prompt(driver, timeout, low, high, log)
     if editor is None:
-        # Fullscreen videos/reels keep the composer as a bottom bar that some
-        # Facebook builds do not expose as a button or placeholder. One tap at
-        # the bottom centre usually opens it; this is the last resort. Skip it
-        # when a bottom navigation bar is visible (the tap would switch tabs).
-        if (
-            _find_displayed(driver, _home_tab_locators()) is None
-            and _tap_ratio(driver, 0.5, 0.93, log)
-        ):
-            _pause(low, high, log, "opening the comment bar")
-            editor = _wait_for_any(
-                driver,
-                _comment_editor_locators(),
-                min(timeout, 10.0),
-                "the comment editor",
-                required=False,
-            )
-            if editor is None:
-                editor = _open_comment_prompt(driver, timeout, low, high, log)
+        # Try the bottom bar once more after the Comment button timed out.
+        editor = _tap_bottom_comment_bar(
+            driver, timeout, low, high, log
+        )
     if editor is None:
         # A few builds keep the placeholder itself focused and editable
         # (custom Compose/React views); typing into it is the last chance.
@@ -441,6 +440,75 @@ def _submit_post_comment(
     return button_text
 
 
+def _focus_comment_editor(
+    driver: Any,
+    editor: Any,
+    timeout: float,
+    low: float,
+    high: float,
+    log: logging.Logger,
+) -> Any:
+    """Click a composer bar and return the editor of the screen it opens."""
+
+    if not _tap_element(driver, editor, log):
+        log.info("Facebook: the comment bar could not be tapped directly")
+        return None
+    _pause(low, high, log, "opening the comment editor")
+    refreshed = _wait_for_any(
+        driver,
+        _comment_editor_locators(),
+        min(timeout, 10.0),
+        "the comment editor",
+        required=False,
+    )
+    if refreshed is not None:
+        log.info("Facebook: comment editor ready")
+        return refreshed
+
+    switch_to = getattr(driver, "switch_to", None)
+    if switch_to is not None:
+        try:
+            active = switch_to.active_element
+        except Exception:
+            active = None
+        if active is not None:
+            try:
+                class_name = (active.get_attribute("class") or "").lower()
+            except Exception:
+                class_name = ""
+            if "edittext" in class_name:
+                return active
+    return editor
+
+
+def _tap_bottom_comment_bar(
+    driver: Any,
+    timeout: float,
+    low: float,
+    high: float,
+    log: logging.Logger,
+) -> Any:
+    """Tap the composer bar at the bottom of a fullscreen media page."""
+
+    if _find_displayed(driver, _home_tab_locators()) is not None:
+        # A bottom navigation bar is visible; this tap would switch tabs.
+        return None
+    if not _tap_ratio(driver, 0.5, 0.93, log):
+        return None
+    log.info("Facebook: tapped the bottom comment bar")
+    _pause(low, high, log, "opening the comment bar")
+    editor = _wait_for_any(
+        driver,
+        _comment_editor_locators(),
+        min(timeout, 10.0),
+        "the comment editor",
+        required=False,
+    )
+    if editor is not None:
+        return editor
+    return _open_comment_prompt(driver, timeout, low, high, log)
+
+
 def _open_comment_prompt(
     driver: Any,
     timeout: float,
@@ -450,9 +518,16 @@ def _open_comment_prompt(
 ) -> Any:
     """Tap a "Write a comment" placeholder and return the editor it opens."""
 
-    prompt = _find_displayed(driver, _comment_prompt_locators())
-    if prompt is None:
+    try:
+        prompt = _wait_for_any(
+            driver,
+            _comment_prompt_locators(),
+            min(timeout, 4.0),
+            "the comment placeholder",
+        )
+    except FacebookAutomationError:
         return None
+    log.info("Facebook: tapping the comment placeholder")
     _tap_element(driver, prompt, log)
     _pause(low, high, log, "opening the comment editor")
     editor = _wait_for_any(
@@ -2140,13 +2215,16 @@ def _submit_comment(
 ) -> str:
     button = _find_displayed(driver, _send_button_locators())
     if button is not None and _tap_element(driver, button, logger):
+        logger.info("Facebook: tapped the send button (%s)", _element_text(button))
         return _element_text(button)
 
     # The full-screen comment composer uses a blue paper-plane icon at the
     # right of the input row; some builds do not expose it with a Send label.
     # Prefer it over the IME action because the keyboard's return key may only
     # insert a newline instead of sending.
+    logger.info("Facebook: tapping the send icon")
     if _tap_send_icon(driver, editor, logger):
+        logger.info("Facebook: tapped the send icon")
         return "SEND_ICON"
 
     execute = getattr(driver, "execute_script", None)
