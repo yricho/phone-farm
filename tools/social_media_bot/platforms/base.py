@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 try:
+    from .. import humanize
     from ..errors import PlatformActionNotSupported, PlatformAutomationError
     from ..models import (
         STATUS_ALREADY_FOLLOWING,
@@ -30,6 +31,7 @@ try:
         PostResult,
     )
 except ImportError:  # pragma: no cover - direct module execution
+    import humanize  # type: ignore[no-redef]
     from errors import PlatformActionNotSupported, PlatformAutomationError
     from models import (
         STATUS_ALREADY_FOLLOWING,
@@ -69,6 +71,9 @@ class PlatformInfo:
     package: str
     actions: Mapping[str, Sequence[str]]
     notes: str = ""
+    #: Activity names that mean "the app is on its home/root screen". Used by
+    #: the human-activity Back step to avoid closing the app from the feed.
+    main_activities: Tuple[str, ...] = ()
 
     def supports(self, action: str) -> bool:
         return action in self.actions
@@ -209,6 +214,47 @@ def contains_locators(*texts: str) -> List[Locator]:
             )
         )
     return locators
+
+
+def description_contains_locators(*fragments: str) -> List[Locator]:
+    """UiAutomator ``descriptionContains`` locators for icon-only buttons.
+
+    React Native screens (the Facebook Reels player, for example) render the
+    like/save/comment buttons as icons: ``text`` is empty and the only label is
+    a long ``content-desc`` such as
+    ``"Tombol suka. Ketuk dua kali dan tahan untuk bereaksi."``. Matching text
+    exactly can never find those, so match a distinctive fragment instead.
+
+    Note that UiAutomator's ``descriptionContains`` is case-insensitive on the
+    current server versions, so one fragment can cover
+    ``"Tombol suka"``/``"Tombol Suka, ditekan."``.
+    """
+    return [
+        (
+            BY_ANDROID_UIAUTOMATOR,
+            'new UiSelector().descriptionContains('
+            f'"{escape_uiautomator(fragment)}")',
+        )
+        for fragment in fragments
+    ]
+
+
+def description_all_locators(*fragments: str) -> List[Locator]:
+    """One selector whose ``content-desc`` must contain every fragment.
+
+    Chained ``descriptionContains`` calls on a single ``UiSelector`` do *not*
+    AND (the second one replaces the first), so use XPath with one ``contains``
+    per fragment. ``translate`` folds the attribute to lower case first so the
+    match does not depend on whether the app capitalises the state,
+    e.g. ``"Tombol suka…"`` vs ``"Tombol Suka, ditekan…"``.
+    """
+    conditions = [
+        "contains(translate(@content-desc, "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
+        f"{xpath_literal(fragment.lower())})"
+        for fragment in fragments
+    ]
+    return [(BY_XPATH, "//*[" + " and ".join(conditions) + "]")]
 
 
 def result_locators(username: str) -> List[Locator]:
@@ -472,6 +518,11 @@ class PlatformAdapter:
     search_submit_with_enter = True
     post_max_chars = 5000
     comment_max_chars = 8000
+    #: Deep links that open the platform's home feed, most reliable first.
+    #: Used by :meth:`go_home` after an action so the phone is left on the
+    #: home screen. Verified for Facebook (``fb://feed``); the other adapters
+    #: fall back to simply activating the app when a link is not handled.
+    home_links: Tuple[str, ...] = ()
 
     # -- metadata ------------------------------------------------------
     @property
@@ -487,6 +538,59 @@ class PlatformAdapter:
 
     def required_fields(self, action: str) -> Tuple[str, ...]:
         return self.info.required_fields(action)
+
+    def go_home(
+        self,
+        driver: Any,
+        *,
+        timeout: float = 10.0,
+        logger: Optional[logging.Logger] = None,
+    ) -> bool:
+        """Bring the app back to its home feed; best effort, never raises.
+
+        Called by the dashboard after every action (follow/post/comment/like/
+        save/report/switch) so the phone is left on the home screen instead of
+        a post, comment box or profile. Returns ``True`` when the deep link or
+        the app activation worked.
+        """
+
+        log = logger or logging.getLogger(f"{self.key}.actions")
+        opened = False
+        execute = getattr(driver, "execute_script", None)
+        if callable(execute):
+            for link in self.home_links:
+                try:
+                    execute(
+                        "mobile: deepLink",
+                        {
+                            "url": link,
+                            "package": self.info.package,
+                            "waitForLaunch": True,
+                        },
+                    )
+                except Exception:
+                    log.debug("Deep link %s failed", link, exc_info=True)
+                    continue
+                opened = True
+                break
+
+        if not opened:
+            activate = getattr(driver, "activate_app", None)
+            if not callable(activate):
+                return False
+            try:
+                activate(self.info.package)
+            except Exception:
+                log.debug("activate_app(%s) failed", self.info.package, exc_info=True)
+                return False
+
+        try:
+            wait_for_foreground(
+                driver, self.info.package, min(timeout, 10.0), log
+            )
+        except Exception:
+            log.debug("App did not confirm the foreground state", exc_info=True)
+        return True
 
     def _require(self, action: str) -> None:
         if not self.supports(action):
@@ -533,7 +637,7 @@ class PlatformAdapter:
             )
             box.click()
             clear_field(box, log)
-            box.send_keys(target)
+            humanize.human_type(box, target, logger=log)
             pause(low, high, log, "typing the username")
 
             if self.search_submit_with_enter:
@@ -616,7 +720,7 @@ class PlatformAdapter:
             )
             editor.click()
             clear_field(editor, log)
-            editor.send_keys(post_text)
+            humanize.human_type(editor, post_text, logger=log)
             pause(low, high, log, "typing the post")
 
             hide_keyboard(driver, log)
@@ -673,7 +777,7 @@ class PlatformAdapter:
 
             editor.click()
             clear_field(editor, log)
-            editor.send_keys(comment_text)
+            humanize.human_type(editor, comment_text, logger=log)
             pause(low, high, log, "typing the comment")
 
             button_text = submit(
@@ -708,14 +812,24 @@ class PlatformAdapter:
             open_url(driver, target_url, self.info.package, log)
             wait_for_foreground(driver, self.info.package, timeout, log)
             pause(low, high, log, "opening the post")
-            button = find_displayed(driver, self.like_locators())
-            if button is None:
+            # Checked before the like button: a pressed button keeps the same
+            # label ("Tombol Suka, ditekan…" vs "Tombol suka…"), so clicking it
+            # again would silently *un*like the post while reporting success.
+            # Polled so a slow reel player still gets the chance to render the
+            # action rail before the action is declared failed.
+            deadline = time.monotonic() + timeout
+            while True:
                 already = find_displayed(driver, self.liked_locators())
                 if already is not None:
                     return EngagementResult(
                         target_url, "like", "already_liked", element_text(already)
                     )
-                raise PlatformAutomationError("Like button not found")
+                button = find_displayed(driver, self.like_locators())
+                if button is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    raise PlatformAutomationError("Like button not found")
+                time.sleep(POLL_INTERVAL)
             button.click()
             pause(low, high, log, "liking the post")
             return EngagementResult(
@@ -776,49 +890,24 @@ class PlatformAdapter:
         timeout: float = 20.0,
         logger: Optional[logging.Logger] = None,
     ) -> EngagementResult:
-        self._require("reply")
-        target_url = normalize_url(url)
-        reply_text = normalize_text(
-            text, "reply_text", self.comment_max_chars
+        """Deprecated alias for :meth:`comment_on_post`.
+
+        Semua adapter mengirim balasan lewat kotak komentar yang sama, jadi
+        "reply" tidak lagi ditawarkan sebagai aksi terpisah di dashboard.
+        Metode ini dipertahankan supaya skrip lama tetap berjalan.
+        """
+
+        result = self.comment_on_post(
+            driver,
+            url,
+            text,
+            delay_range=delay_range,
+            timeout=timeout,
+            logger=logger,
         )
-        timeout = validate_timeout(timeout)
-        low, high = validate_delay_range(delay_range)
-        log = logger or logging.getLogger(f"{self.key}.actions")
-        try:
-            open_url(driver, target_url, self.info.package, log)
-            wait_for_foreground(driver, self.info.package, timeout, log)
-            pause(low, high, log, "opening the post")
-            editor = find_displayed(driver, self.comment_editor_locators())
-            if editor is None:
-                button = wait_for_any(
-                    driver,
-                    self.comment_button_locators(),
-                    timeout,
-                    f"{self.label} reply button",
-                )
-                button.click()
-                pause(low, high, log, "opening the reply box")
-                editor = wait_for_any(
-                    driver,
-                    self.comment_editor_locators(),
-                    timeout,
-                    f"{self.label} reply editor",
-                )
-            editor.click()
-            clear_field(editor, log)
-            editor.send_keys(reply_text)
-            pause(low, high, log, "typing the reply")
-            button_text = submit(driver, self.comment_submit_locators(), log)
-            pause(low, high, log, "sending the reply")
-            return EngagementResult(
-                target_url, "reply", STATUS_REPLIED, button_text
-            )
-        except (PlatformActionNotSupported, PlatformAutomationError):
-            raise
-        except Exception as exc:
-            raise PlatformAutomationError(
-                f"{self.label} reply_to_post({target_url!r}) failed: {exc}"
-            ) from exc
+        return EngagementResult(
+            result.target_url, "reply", STATUS_REPLIED, result.button_text
+        )
 
     def report_post(
         self,

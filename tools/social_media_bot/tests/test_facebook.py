@@ -15,6 +15,11 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import humanize  # noqa: E402
+
+# Typing must be instant in tests: the delays are exercised separately.
+humanize.set_profile(humanize.TypingProfile((0.0, 0.0), (0.0, 0.0)))
+
 import facebook  # noqa: E402
 from facebook import (  # noqa: E402
     FacebookAutomationError,
@@ -69,6 +74,9 @@ class FakeElement:
 
     def is_displayed(self):
         return self.displayed
+
+    def is_enabled(self):
+        return self.enabled is not False
 
     def get_attribute(self, name):
         return {
@@ -250,6 +258,18 @@ def build_composer_elements(
     return elements, {"prompt": prompt, "editor": editor, "button": button}
 
 
+class SubmitOnClickElement(FakeElement):
+    """Send button that closes the composer when clicked."""
+
+    def __init__(self, editor, **kwargs):
+        super().__init__(**kwargs)
+        self.editor = editor
+
+    def click(self):
+        super().click()
+        self.editor.displayed = False
+
+
 class RevealOnClickElement(FakeElement):
     """Element that makes another element visible when clicked."""
 
@@ -309,7 +329,8 @@ def build_comment_elements(
         content_desc="Comment",
         class_name="android.widget.Button",
     )
-    send_button = FakeElement(
+    send_button = SubmitOnClickElement(
+        editor,
         text=send_text,
         content_desc=send_text,
         class_name="android.widget.Button",
@@ -1463,6 +1484,112 @@ class CommentOnPostTests(unittest.TestCase):
         self.assertEqual(result.target_url, deep_link)
         self.assertEqual(driver.scripts[0][1]["url"], deep_link)
 
+    def test_comment_strips_the_locale_from_group_photo_urls(self):
+        url = (
+            "https://www.facebook.com/photo/?fbid=2593531931169247"
+            "&set=g.723801920258683&locale=ka_GE"
+        )
+        elements, _refs = build_comment_elements()
+        driver = FakeDriver(elements)
+
+        result = comment_on_post(driver, url, "Halo grup")
+
+        self.assertNotIn("locale=", result.target_url)
+        self.assertIn("fbid=2593531931169247", result.target_url)
+        self.assertIn("set=g.723801920258683", result.target_url)
+        opened = next(
+            args["url"]
+            for script, args in driver.scripts
+            if script == "mobile: deepLink"
+        )
+        self.assertEqual(opened, result.target_url)
+
+    def test_comment_canonicalizes_a_photo_url_without_trailing_slash(self):
+        url = (
+            "https://www.facebook.com/photo?fbid=3324676784385311"
+            "&set=a.319761124876907"
+        )
+        elements, _refs = build_comment_elements()
+        driver = FakeDriver(elements)
+
+        result = comment_on_post(driver, url, "Halo foto")
+
+        self.assertIn("/photo/?fbid=3324676784385311", result.target_url)
+
+    def test_comment_wakes_the_screen_before_opening_the_url(self):
+        elements, _refs = build_comment_elements()
+        driver = FakeDriver(elements)
+
+        comment_on_post(driver, self.URL, "Halo")
+
+        self.assertEqual(driver.keycodes[0], facebook.KEYCODE_WAKEUP)
+
+    def test_reel_closes_the_next_reel_pill_before_commenting(self):
+        editor = FakeElement(
+            class_name="android.widget.EditText", displayed=False
+        )
+        close = FakeElement(
+            content_desc="Tutup pill",
+            class_name="android.widget.Button",
+        )
+
+        class DismissOnClick(FakeElement):
+            def click(self):
+                super().click()
+                self.displayed = False
+
+        close = DismissOnClick(
+            content_desc="Tutup pill",
+            class_name="android.widget.Button",
+        )
+        comment = RevealOnClickElement(
+            editor,
+            content_desc="382 komentar",
+            class_name="android.widget.Button",
+        )
+        send = SubmitOnClickElement(
+            editor,
+            text="Kirim",
+            content_desc="Kirim",
+            class_name="android.widget.Button",
+        )
+        driver = FakeDriver([close, comment, editor, send])
+
+        result = comment_on_post(
+            driver, "https://www.facebook.com/reel/1141374371716975", "Halo reel"
+        )
+
+        self.assertTrue(result.commented)
+        self.assertEqual(close.clicked, 1)
+        self.assertFalse(close.displayed)
+        self.assertEqual(comment.clicked, 1)
+        self.assertEqual(editor.text, "Halo reel")
+        self.assertEqual(send.clicked, 1)
+
+    def test_comment_taps_a_counted_comment_button(self):
+        editor = FakeElement(
+            class_name="android.widget.EditText", displayed=False
+        )
+        button = RevealOnClickElement(
+            editor,
+            content_desc="Komentar, 4 komentar",
+            class_name="android.widget.Button",
+        )
+        send = SubmitOnClickElement(
+            editor,
+            text="Kirim",
+            content_desc="Kirim",
+            class_name="android.widget.Button",
+        )
+        driver = FakeDriver([button, editor, send])
+
+        result = comment_on_post(driver, self.URL, "Halo hitung")
+
+        self.assertTrue(result.commented)
+        self.assertEqual(button.clicked, 1)
+        self.assertEqual(editor.text, "Halo hitung")
+        self.assertEqual(send.clicked, 1)
+
     def test_comment_supports_indonesian_send_label(self):
         elements, refs = build_comment_elements(send_text="Kirim")
         driver = FakeDriver(elements)
@@ -1486,7 +1613,7 @@ class CommentOnPostTests(unittest.TestCase):
 
         self.assertTrue(result.commented)
         self.assertEqual(result.button_text, "ENTER")
-        self.assertEqual(driver.keycodes, [66])
+        self.assertIn(66, driver.keycodes)
         self.assertEqual(refs["editor"].text, "")
 
     def test_comment_falls_back_to_ime_when_enter_does_not_send(self):
@@ -1502,7 +1629,7 @@ class CommentOnPostTests(unittest.TestCase):
         result = comment_on_post(driver, self.URL, "Halo")
 
         self.assertEqual(result.button_text, "IME_SEND")
-        self.assertEqual(driver.keycodes, [66])
+        self.assertIn(66, driver.keycodes)
         self.assertIn(
             ("mobile: performEditorAction", {"action": "send"}),
             driver.scripts,
@@ -1653,6 +1780,8 @@ class ReplyPostTests(unittest.TestCase):
             self.VIDEO_URL,
             "https://www.facebook.com/groups/123/posts/456/",
             "https://www.facebook.com/reel/9876543210/",
+            "https://www.facebook.com/photo/?fbid=2593531931169247"
+            "&set=g.723801920258683&locale=ka_GE",
             "fb://photo/?fbid=1234567890",
         )
         for url in urls:
@@ -1665,12 +1794,12 @@ class ReplyPostTests(unittest.TestCase):
                 )
 
                 self.assertEqual(result.status, facebook.STATUS_REPLIED)
-                self.assertEqual(result.target_url, url)
+                self.assertNotIn("locale=", result.target_url)
                 self.assertEqual(refs["editor"].text, "Balasan")
                 self.assertTrue(
                     any(
                         script == "mobile: deepLink"
-                        and (args or {}).get("url") == url
+                        and (args or {}).get("url") == result.target_url
                         for script, args in driver.scripts
                     )
                 )
@@ -1682,7 +1811,8 @@ class ReplyPostTests(unittest.TestCase):
         prompt = RevealOnClickElement(
             editor, text="Write a comment…"
         )
-        send = FakeElement(
+        send = SubmitOnClickElement(
+            editor,
             text="Send",
             content_desc="Send",
             class_name="android.widget.Button",
@@ -1704,7 +1834,8 @@ class ReplyPostTests(unittest.TestCase):
             displayed=False,
         )
         prompt = RevealOnClickElement(editor, text="Write a comment…")
-        send = FakeElement(
+        send = SubmitOnClickElement(
+            editor,
             text="Send",
             content_desc="Send",
             class_name="android.widget.Button",
@@ -1723,7 +1854,8 @@ class ReplyPostTests(unittest.TestCase):
         editor = FakeElement(
             class_name="android.widget.EditText", displayed=False
         )
-        send = FakeElement(
+        send = SubmitOnClickElement(
+            editor,
             text="Send",
             content_desc="Send",
             class_name="android.widget.Button",
@@ -1755,7 +1887,8 @@ class ReplyPostTests(unittest.TestCase):
 
     def test_reply_uses_the_focused_prompt_when_no_edittext_appears(self):
         prompt = FakeElement(text="Write a comment…")
-        send = FakeElement(
+        send = SubmitOnClickElement(
+            prompt,
             text="Send",
             content_desc="Send",
             class_name="android.widget.Button",
@@ -1941,6 +2074,45 @@ class ReportPostTests(unittest.TestCase):
 
         self.assertIn("did not reach a confirmation", str(ctx.exception))
 
+    def test_report_reel_scrolls_to_the_support_entry_and_confirms(self):
+        confirmation = FakeElement(
+            text="Terima kasih sudah memberi tahu kami", displayed=False
+        )
+        reason = RevealOnClickElement(
+            confirmation, text="Saya tidak ingin melihat ini", displayed=False
+        )
+        entry = FakeElement(
+            content_desc="Cari dukungan atau laporkan reel, Laporkan ke Facebook",
+            class_name="android.widget.Button",
+            displayed=False,
+        )
+        menu = FakeElement(
+            content_desc="Opsi lainnya",
+            class_name="android.widget.Button",
+        )
+
+        class RevealOnSwipe(FakeDriver):
+            def swipe(self, *args):
+                super().swipe(*args)
+                entry.displayed = True
+                reason.displayed = True
+
+        driver = RevealOnSwipe([menu, entry, reason, confirmation])
+
+        result = report_post(
+            driver,
+            "https://www.facebook.com/reel/1141374371716975",
+            "spam",
+            timeout=0.2,
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_REPORTED)
+        self.assertEqual(result.button_text, "Terima kasih sudah memberi tahu kami")
+        self.assertEqual(menu.clicked, 1)
+        self.assertGreaterEqual(len(driver.swipes), 1)
+        self.assertEqual(entry.clicked, 1)
+        self.assertEqual(reason.clicked, 1)
+
     def test_report_post_validates_arguments(self):
         driver = FakeDriver([])
         for reason in ("", "   "):
@@ -1974,3 +2146,263 @@ class ReportPostTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+ACCOUNT_LIST_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0" width="1080" height="2280">
+  <android.widget.Button content-desc="Tutup" clickable="true" bounds="[477,1037][603,1079]" />
+  <android.view.ViewGroup content-desc="Jerry Atma" clickable="true" bounds="[53,1237][1027,1406]" />
+  <android.view.ViewGroup content-desc="Bernard Algozhali, 3 notifikasi" clickable="true" bounds="[53,1406][1027,1585]" />
+  <android.view.ViewGroup content-desc="Mira Angelitha, 3 notifikasi" clickable="true" bounds="[53,1585][1027,1764]" />
+  <android.view.ViewGroup content-desc="Pinehas Asdar, 1 notifikasi" clickable="true" bounds="[53,1764][1027,1943]" />
+  <android.widget.Button content-desc="Login ke akun lain" clickable="true" bounds="[53,1943][1027,2112]" />
+  <android.view.ViewGroup content-desc="Akun lainnya" clickable="false" bounds="[390,1109][690,1187]" />
+</hierarchy>
+"""
+
+HOME_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0" width="1080" height="2280">
+  <android.widget.Button content-desc="Menu" clickable="true" bounds="[11,108][127,224]" />
+</hierarchy>
+"""
+
+
+def switcher_xml(active):
+    """The profile switcher sheet: active profile card + "Akun lainnya" row."""
+
+    return f"""<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0" width="1080" height="2280">
+  <android.widget.Button content-desc="Tutup" clickable="true" bounds="[477,785][603,827]" />
+  <android.view.ViewGroup content-desc="{active}" clickable="true" bounds="[42,869][1038,1038]">
+    <android.view.ViewGroup text="{active}" clickable="false" bounds="[221,924][454,982]" />
+  </android.view.ViewGroup>
+  <android.widget.Button content-desc="Buat Halaman Facebook" clickable="true" bounds="[42,1038][1038,1207]" />
+  <android.widget.Button content-desc="Akun lainnyaTitik merah dengan notifikasi baru" clickable="true" bounds="[42,1207][1038,1376]">
+    <android.view.ViewGroup text="Akun lainnya" clickable="false" bounds="[221,1262][486,1320]" />
+  </android.widget.Button>
+</hierarchy>
+"""
+
+
+class StepElement(FakeElement):
+    """Element that advances the fake app to the next screen when tapped."""
+
+    def __init__(self, on_click=None, **kwargs):
+        super().__init__(**kwargs)
+        self.on_click = on_click
+
+    def click(self):
+        super().click()
+        if self.on_click is not None:
+            self.on_click()
+
+
+class SwitchDriver(FakeDriver):
+    """Fake app that walks home -> drawer -> switcher -> account list."""
+
+    def __init__(self, active="Jerry Atma", account_xml=None):
+        self.active = active
+        self.account_xml = account_xml or ACCOUNT_LIST_XML
+        self.phase = "home"
+        self.taps = []
+        menu = StepElement(
+            content_desc="Menu",
+            clickable=True,
+            on_click=lambda: self.set_phase("drawer"),
+        )
+        chevron = StepElement(
+            content_desc="Buka pengalih profil, 6 notifikasi",
+            clickable=True,
+            on_click=lambda: self.set_phase("switcher"),
+        )
+        close = StepElement(content_desc="Tutup", clickable=True)
+        other = StepElement(
+            content_desc="Akun lainnyaTitik merah dengan notifikasi baru",
+            clickable=True,
+            on_click=lambda: self.set_phase("accounts"),
+        )
+        super().__init__([menu, chevron, other, close])
+        self.close_button = close
+
+    def set_phase(self, phase):
+        self.phase = phase
+
+    @property
+    def page_source(self):
+        if self.phase == "accounts":
+            return self.account_xml
+        if self.phase == "switcher":
+            return switcher_xml(self.active)
+        return HOME_XML
+
+    @page_source.setter
+    def page_source(self, value):
+        # FakeDriver.__init__ assigns "" before the phases exist.
+        pass
+
+    def execute_script(self, script, args=None):
+        super().execute_script(script, args)
+        if script == "mobile: clickGesture":
+            self.taps.append((args["x"], args["y"]))
+            self.switched_name = self._row_at(args["y"])
+            self.set_phase("switched")
+        return None
+
+    def _row_at(self, y):
+        for row in facebook.parse_account_rows(self.account_xml):
+            if row["bounds"][1] <= y <= row["bounds"][3]:
+                return row["name"]
+        return ""
+
+    def find_elements(self, by, value):
+        if self.phase == "switched" and by == "-android uiautomator":
+            if "Login sebagai" in value:
+                return [
+                    FakeElement(text=f"Login sebagai {self.switched_name}...")
+                ]
+        return super().find_elements(by, value)
+
+
+class SwitchAccountTests(unittest.TestCase):
+    URL_PLACEHOLDER = ""
+
+    def test_parse_account_rows_strips_badges_and_skips_buttons(self):
+        rows = facebook.parse_account_rows(ACCOUNT_LIST_XML)
+
+        self.assertEqual(
+            [row["name"] for row in rows],
+            ["Jerry Atma", "Bernard Algozhali", "Mira Angelitha", "Pinehas Asdar"],
+        )
+        self.assertEqual(rows[1]["bounds"], (53, 1406, 1027, 1585))
+        self.assertEqual(rows[1]["desc"], "Bernard Algozhali, 3 notifikasi")
+
+    def test_parse_account_rows_rejects_invalid_xml(self):
+        with self.assertRaises(FacebookAutomationError):
+            facebook.parse_account_rows("<hierarchy>")
+
+    def test_switch_account_next_rotates_to_the_least_recently_used(self):
+        """The active profile is listed first and last-used is second.
+
+        Taking the row right below the active one would bounce between two
+        accounts; "next" must take the last row (longest unused) instead.
+        """
+
+        driver = SwitchDriver(active="Jerry Atma")
+
+        result = facebook.switch_account(
+            driver, "next", timeout=0.1, delay_range=(0, 0)
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_SWITCHED)
+        self.assertEqual(result.from_account, "Jerry Atma")
+        self.assertEqual(result.to_account, "Pinehas Asdar")
+        self.assertTrue(result.switched)
+        # Pinehas Asdar row centre: (53+1027)/2, (1764+1943)/2
+        self.assertEqual(driver.taps, [(540, 1853)])
+
+    def test_switch_account_next_follows_the_active_row(self):
+        """If the active profile is not the first row, take the row after it."""
+
+        driver = SwitchDriver(active="Bernard Algozhali")
+
+        result = facebook.switch_account(
+            driver, "next", timeout=0.1, delay_range=(0, 0)
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_SWITCHED)
+        self.assertEqual(result.from_account, "Bernard Algozhali")
+        self.assertEqual(result.to_account, "Mira Angelitha")
+        # Mira Angelitha row centre: (53+1027)/2, (1585+1764)/2
+        self.assertEqual(driver.taps, [(540, 1674)])
+
+    def test_switch_account_reopens_the_feed_from_a_fullscreen_reel(self):
+        """A reel player has no header, so the flow deep links back to the feed."""
+
+        class ReelDriver(SwitchDriver):
+            def __init__(self):
+                super().__init__()
+                self.deep_links = []
+                self.set_phase("reel")
+
+            @property
+            def page_source(self):
+                if self.phase == "reel":
+                    return (
+                        "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+                        "<hierarchy rotation='0' width='1080' height='2280'>"
+                        "<android.widget.Button content-desc='Video' clickable='true'"
+                        " bounds='[0,225][1080,2154]' />"
+                        "</hierarchy>"
+                    )
+                return super().page_source
+
+            @page_source.setter
+            def page_source(self, value):
+                pass
+
+            def execute_script(self, script, args=None):
+                if script == "mobile: deepLink":
+                    self.deep_links.append((args or {}).get("url"))
+                    self.set_phase("home")
+                    return None
+                return super().execute_script(script, args)
+
+            def find_elements(self, by, value):
+                # A full-screen player shows no header controls at all.
+                if self.phase == "reel":
+                    return []
+                return super().find_elements(by, value)
+
+        driver = ReelDriver()
+
+        result = facebook.switch_account(
+            driver, "next", timeout=0.1, delay_range=(0, 0)
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_SWITCHED)
+        self.assertIn("fb://feed", driver.deep_links)
+
+    def test_switch_account_by_name(self):
+        driver = SwitchDriver()
+
+        result = facebook.switch_account(
+            driver, "mira angelitha", timeout=0.1,
+            delay_range=(0, 0),
+        )
+
+        self.assertEqual(result.status, facebook.STATUS_SWITCHED)
+        self.assertEqual(result.from_account, "Jerry Atma")
+        self.assertEqual(result.to_account, "Mira Angelitha")
+        # Mira row center: (53+1027)/2, (1585+1764)/2
+        self.assertEqual(driver.taps, [(540, 1674)])
+
+    def test_switch_account_reports_an_already_active_profile(self):
+        driver = SwitchDriver()
+
+        result = facebook.switch_account(driver, "Jerry Atma", timeout=0.1, delay_range=(0, 0))
+
+        self.assertEqual(result.status, facebook.STATUS_ALREADY_ACTIVE)
+        self.assertFalse(result.switched)
+        self.assertEqual(driver.taps, [])
+        self.assertEqual(driver.close_button.clicked, 1)
+
+    def test_switch_account_lists_available_profiles_when_missing(self):
+        driver = SwitchDriver()
+
+        with self.assertRaises(FacebookAutomationError) as ctx:
+            facebook.switch_account(driver, "Tidak Ada", timeout=0.1, delay_range=(0, 0))
+
+        self.assertIn("Bernard Algozhali", str(ctx.exception))
+        self.assertEqual(driver.taps, [])
+
+    def test_switch_account_rejects_a_non_string_account(self):
+        with self.assertRaises(ValueError):
+            facebook.switch_account(SwitchDriver(), 42)
+
+    def test_switch_account_defaults_to_next(self):
+        driver = SwitchDriver()
+
+        result = facebook.switch_account(driver, timeout=0.1, delay_range=(0, 0))
+
+        self.assertEqual(result.status, facebook.STATUS_SWITCHED)
+        self.assertEqual(result.account, "next")

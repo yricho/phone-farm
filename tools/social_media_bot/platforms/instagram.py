@@ -34,13 +34,15 @@ class InstagramPlatform(PlatformAdapter):
             "comment": ("url", "text"),
             "like": ("url",),
             "save": ("url",),
-            "reply": ("url", "text"),
         },
         notes=(
             "Instagram hanya mendukung follow & comment; posting butuh media "
             "sehingga tidak tersedia lewat teks saja."
         ),
     )
+
+    #: Best effort: the Instagram app handles its own web home link.
+    home_links = ("https://www.instagram.com/",)
     comment_max_chars = 2200
 
     def search_entry_locators(self) -> List[Locator]:

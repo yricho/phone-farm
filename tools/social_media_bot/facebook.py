@@ -20,11 +20,13 @@ import time
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
+    from . import humanize
     from .errors import FacebookAutomationError
     from .models import (
+        STATUS_ALREADY_ACTIVE,
         STATUS_ALREADY_FOLLOWING,
         STATUS_ALREADY_REPORTED,
         STATUS_COMMENTED,
@@ -32,14 +34,18 @@ try:
         STATUS_POSTED,
         STATUS_REPLIED,
         STATUS_REPORTED,
+        STATUS_SWITCHED,
         CommentResult,
         EngagementResult,
         FollowResult,
         PostResult,
+        SwitchResult,
     )
 except ImportError:  # pragma: no cover - direct module execution
+    import humanize  # type: ignore[no-redef]
     from errors import FacebookAutomationError
     from models import (
+        STATUS_ALREADY_ACTIVE,
         STATUS_ALREADY_FOLLOWING,
         STATUS_ALREADY_REPORTED,
         STATUS_COMMENTED,
@@ -47,10 +53,12 @@ except ImportError:  # pragma: no cover - direct module execution
         STATUS_POSTED,
         STATUS_REPLIED,
         STATUS_REPORTED,
+        STATUS_SWITCHED,
         CommentResult,
         EngagementResult,
         FollowResult,
         PostResult,
+        SwitchResult,
     )
 
 __all__ = [
@@ -62,11 +70,14 @@ __all__ = [
     "STATUS_COMMENTED",
     "STATUS_FOLLOWED",
     "STATUS_POSTED",
+    "SwitchResult",
     "comment_on_post",
     "create_post",
     "follow_user",
+    "parse_account_rows",
     "reply_to_post",
     "report_post",
+    "switch_account",
 ]
 
 FACEBOOK_PACKAGE = "com.facebook.katana"
@@ -151,7 +162,7 @@ def follow_user(
             driver, _search_box_locators(), timeout, "Facebook search box"
         )
         _clear(search_box, log)
-        search_box.send_keys(username)
+        humanize.human_type(search_box, username, logger=log)
         _pause(low, high, log, "typing the username")
 
         driver.press_keycode(KEYCODE_ENTER)
@@ -184,6 +195,106 @@ def follow_user(
     except Exception as exc:
         raise FacebookAutomationError(
             f"follow_user({username!r}) failed on {package}: {exc}"
+        ) from exc
+
+
+def switch_account(
+    driver: Any,
+    account: str = "next",
+    *,
+    delay_range: Sequence[float] = DEFAULT_DELAY_RANGE,
+    timeout: float = 20.0,
+    package: str = FACEBOOK_PACKAGE,
+    logger: Optional[logging.Logger] = None,
+) -> SwitchResult:
+    """Switch the Facebook app to another logged-in profile.
+
+    Walks the same path an operator uses: open the app, tap the header menu
+    (hamburger) - or the profile avatar on layouts that show it instead -,
+    tap the profile chevron, tap **Akun lainnya** / *Other accounts*, then tap
+    the requested profile in the list.
+
+    Args:
+        driver: Connected Appium ``WebDriver``, e.g. ``bot.get_driver(udid)``.
+        account: Profile name to activate (case-insensitive, exact then
+            substring), or ``"next"`` to rotate to the least recently used
+            profile. Facebook lists the active profile first and then the
+            others by recent use, so the last row is the account that has been
+            idle the longest - that is what makes ``"next"`` visit every
+            signed-in profile instead of bouncing between the first two.
+        delay_range: ``(min, max)`` seconds between steps.
+        timeout: Seconds to wait for each UI element and for the login splash.
+        package: Facebook package name (``com.facebook.lite`` for Lite).
+        logger: Optional logger; defaults to a module-level logger.
+
+    Returns:
+        :class:`SwitchResult` with status ``"switched"`` (profile changed) or
+        ``"already_active"`` (the requested profile was already signed in).
+
+    Raises:
+        ValueError: *account*, *delay_range* or *timeout* is invalid.
+        FacebookAutomationError: A step failed, the account was not found, or
+            the app switched to a different profile than requested.
+    """
+    target = _normalize_account(account)
+    if timeout <= 0:
+        raise ValueError("timeout must be > 0")
+    low, high = _validate_delay_range(delay_range)
+    log = logger or logging.getLogger(__name__)
+
+    log.info("Facebook: switching account to %r", target)
+    try:
+        driver.activate_app(package)
+        _wait_for_foreground(driver, package, timeout, log)
+        _pause(low, high, log, "opening Facebook")
+
+        active = _open_account_list(
+            driver, timeout, low, high, log, package=package
+        )
+        rows = _wait_for_account_rows(driver, timeout, log)
+        if not active:
+            active = rows[0]["name"]
+        chosen = _pick_account_row(rows, target, active)
+
+        if chosen["name"].lower() == active.lower() and target != "next":
+            log.info("Facebook: %r is already the active profile", active)
+            _close_account_sheet(driver, log)
+            return SwitchResult(
+                target, STATUS_ALREADY_ACTIVE, active, active
+            )
+
+        x = (chosen["bounds"][0] + chosen["bounds"][2]) // 2
+        y = (chosen["bounds"][1] + chosen["bounds"][3]) // 2
+        log.info("Facebook: tapping profile %r at (%d, %d)", chosen["name"], x, y)
+        if not _tap_point(driver, x, y, log):
+            raise FacebookAutomationError(
+                f"could not tap the profile row for {chosen['name']!r}"
+            )
+        _pause(low, high, log, "switching profile")
+
+        confirmed = _wait_for_login_banner(driver, timeout, log)
+        if confirmed and confirmed.lower() != chosen["name"].lower():
+            raise FacebookAutomationError(
+                f"switched to {confirmed!r} but {chosen['name']!r} was requested"
+            )
+
+        _wait_for_foreground(driver, package, timeout, log)
+        log.info(
+            "Facebook: switched profile %r -> %r",
+            active,
+            confirmed or chosen["name"],
+        )
+        return SwitchResult(
+            target,
+            STATUS_SWITCHED,
+            active,
+            confirmed or chosen["name"],
+        )
+    except FacebookAutomationError:
+        raise
+    except Exception as exc:
+        raise FacebookAutomationError(
+            f"switch_account({target!r}) failed on {package}: {exc}"
         ) from exc
 
 
@@ -306,7 +417,7 @@ def _publish_post(
         logger.debug("Facebook: could not tap the editor; typing into the focus")
     _pause(low, high, logger, "focusing the post editor")
     _clear(editor, logger)
-    editor.send_keys(text)
+    humanize.human_type(editor, text, logger=logger)
     _pause(low, high, logger, "typing the post")
 
     # Some Facebook builds open a dedicated text screen: the top-right
@@ -350,6 +461,55 @@ def _publish_post(
     return PostResult(text, STATUS_POSTED, _element_text(post_button))
 
 
+def _open_comment_button(
+    driver: Any,
+    search_timeout: float,
+    timeout: float,
+    low: float,
+    high: float,
+    log: logging.Logger,
+) -> Any:
+    """Tap the Comment action of a photo/feed post and open its editor."""
+
+    button = _wait_for_any(
+        driver,
+        _comment_button_locators(),
+        search_timeout,
+        "the comment button",
+        required=False,
+    )
+    if button is None:
+        return None
+
+    if not _tap_element(driver, button, log):
+        button.click()
+    _pause(low, high, log, "opening the comment box")
+    editor = _wait_for_any(
+        driver,
+        _comment_editor_locators(),
+        min(timeout, 6.0),
+        "the comment editor",
+        required=False,
+    )
+    if editor is None:
+        # Facebook's accessibility click on the photo action bar can be a
+        # no-op; a real coordinate tap opens the comment drawer.
+        if _tap_center(driver, button, log):
+            _pause(low, high, log, "opening the comment box again")
+            editor = _wait_for_any(
+                driver,
+                _comment_editor_locators(),
+                timeout,
+                "the comment editor",
+                required=False,
+            )
+    if editor is not None:
+        editor = _focus_comment_editor(driver, editor, timeout, low, high, log)
+    if editor is None:
+        editor = _open_comment_prompt(driver, timeout, low, high, log)
+    return editor
+
+
 def _submit_post_comment(
     driver: Any,
     url: str,
@@ -369,10 +529,15 @@ def _submit_post_comment(
     comment button/editor/send building blocks.
     """
 
+    # Phones on the farm sleep between jobs; a black/locked screen makes the
+    # deep link fail with "Could not open <url> inside <package>".
+    _wake_device(driver, log)
     log.info("Facebook: opening the post URL")
     _open_url(driver, url, package, log)
     _wait_for_foreground(driver, package, timeout, log)
     _pause(low, high, log, "opening the post")
+    _dismiss_reel_suggestion(driver, log)
+    _pause(low, high, log, "closing the next-reel pill")
 
     editor = _find_displayed(driver, _comment_editor_locators())
     if editor is not None:
@@ -383,7 +548,16 @@ def _submit_post_comment(
             driver, editor, timeout, low, high, log
         )
     if editor is None:
+        # Photo/feed/reel posts have a Comment action. Check it before the
+        # placeholder/bottom bar: on a photo the bottom-bar tap hides the
+        # action bar, and on a reel the next-reel pill can swallow the tap.
+        editor = _open_comment_button(
+            driver, 1.0, timeout, low, high, log
+        )
+    if editor is None:
         editor = _open_comment_prompt(driver, timeout, low, high, log)
+    if editor is None:
+        _dismiss_reel_suggestion(driver, log)
     if editor is None:
         # Fullscreen videos/reels have no Comment button and no bottom
         # navigation; tap the comment bar early instead of waiting 20s.
@@ -391,34 +565,9 @@ def _submit_post_comment(
             driver, timeout, low, high, log
         )
     if editor is None:
-        try:
-            comment_button = _wait_for_any(
-                driver,
-                _comment_button_locators(),
-                timeout,
-                "the comment button",
-            )
-        except FacebookAutomationError:
-            comment_button = None
-        if comment_button is not None:
-            if not _tap_element(driver, comment_button, log):
-                # Some photo/video action bars expose a plain label instead of
-                # a clickable button; a coordinate tap handles those.
-                comment_button.click()
-            _pause(low, high, log, "opening the comment box")
-            editor = _wait_for_any(
-                driver,
-                _comment_editor_locators(),
-                timeout,
-                "the comment editor",
-                required=False,
-            )
-            if editor is None:
-                editor = _open_comment_prompt(driver, timeout, low, high, log)
-    if editor is None:
-        # Try the bottom bar once more after the Comment button timed out.
-        editor = _tap_bottom_comment_bar(
-            driver, timeout, low, high, log
+        # The Comment action may render late; wait for it after the bottom bar.
+        editor = _open_comment_button(
+            driver, timeout, timeout, low, high, log
         )
     if editor is None:
         # A few builds keep the placeholder itself focused and editable
@@ -432,7 +581,7 @@ def _submit_post_comment(
 
     editor.click()
     _clear(editor, log)
-    editor.send_keys(text)
+    humanize.human_type(editor, text, logger=log)
     _pause(low, high, log, f"typing the {action}")
 
     button_text = _submit_comment(driver, editor, log)
@@ -463,10 +612,19 @@ def _focus_comment_editor(
     refreshed = _wait_for_any(
         driver,
         _comment_editor_locators(),
-        min(timeout, 10.0),
+        min(timeout, 6.0),
         "the comment editor",
         required=False,
     )
+    if refreshed is None and _tap_center(driver, editor, log):
+        _pause(low, high, log, "opening the comment editor again")
+        refreshed = _wait_for_any(
+            driver,
+            _comment_editor_locators(),
+            min(timeout, 6.0),
+            "the comment editor",
+            required=False,
+        )
     if refreshed is not None:
         log.info("Facebook: comment editor ready")
         return refreshed
@@ -515,6 +673,28 @@ def _tap_bottom_comment_bar(
     return _open_comment_prompt(driver, timeout, low, high, log)
 
 
+def _dismiss_reel_suggestion(driver: Any, log: logging.Logger) -> bool:
+    """Close the "SELANJUTNYA" next-reel pill that covers the comment bar.
+
+    Tapping the pill opens the suggested reel instead of the comment box, which
+    looked like the bot "clicking the next content" before commenting.
+    """
+
+    element = _find_displayed(driver, _reel_suggestion_close_locators())
+    if element is None:
+        return False
+    log.info("Facebook: closing the suggested next reel")
+    if not _tap_element(driver, element, log):
+        element.click()
+    try:
+        still_visible = element.is_displayed()
+    except Exception:
+        still_visible = False
+    if still_visible:
+        _tap_center(driver, element, log)
+    return True
+
+
 def _open_comment_prompt(
     driver: Any,
     timeout: float,
@@ -543,6 +723,15 @@ def _open_comment_prompt(
         "the comment editor",
         required=False,
     )
+    if editor is None and _tap_center(driver, prompt, log):
+        _pause(low, high, log, "opening the comment editor again")
+        editor = _wait_for_any(
+            driver,
+            _comment_editor_locators(),
+            min(timeout, 10.0),
+            "the comment editor",
+            required=False,
+        )
     if editor is not None:
         return editor
     # The field may be focused without being reported as displayed yet.
@@ -709,10 +898,54 @@ def reply_to_post(
         ) from exc
 
 
+def _swipe_up_once(driver: Any, logger: logging.Logger) -> bool:
+    """Swipe up once to reveal entries below the fold in a menu."""
+
+    try:
+        size = driver.get_window_size()
+        width = int(size.get("width", 0))
+        height = int(size.get("height", 0))
+    except Exception:
+        return False
+    if width <= 0 or height <= 0:
+        return False
+    swipe = getattr(driver, "swipe", None)
+    if callable(swipe):
+        try:
+            swipe(
+                width // 2,
+                int(height * 0.75),
+                width // 2,
+                int(height * 0.40),
+                300,
+            )
+            return True
+        except Exception:
+            logger.debug("swipe failed; trying swipeGesture", exc_info=True)
+    execute = getattr(driver, "execute_script", None)
+    if callable(execute):
+        try:
+            execute(
+                "mobile: swipeGesture",
+                {
+                    "left": width // 4,
+                    "top": int(height * 0.35),
+                    "width": width // 2,
+                    "height": int(height * 0.45),
+                    "direction": "up",
+                    "percent": 0.8,
+                },
+            )
+            return True
+        except Exception:
+            logger.debug("swipeGesture failed", exc_info=True)
+    return False
+
+
 def report_post(
     driver: Any,
     target_url: str,
-    reason: str = "spam",
+    reason: str = "i_dont_like",
     *,
     delay_range: Sequence[float] = DEFAULT_DELAY_RANGE,
     timeout: float = 20.0,
@@ -784,12 +1017,24 @@ def report_post(
             )
         _pause(low, high, log, "opening the post menu")
 
-        entry = _wait_for_any(
-            driver,
-            _report_menu_locators(),
-            timeout,
-            "the Report post menu item",
-        )
+        entry = _find_displayed(driver, _report_menu_locators())
+        if entry is None:
+            # The Reel sheet puts "Cari dukungan atau laporkan reel" below the
+            # fold; scroll the menu instead of timing out on an invisible item.
+            for _attempt in range(4):
+                if not _swipe_up_once(driver, log):
+                    break
+                time.sleep(0.4)
+                entry = _find_displayed(driver, _report_menu_locators())
+                if entry is not None:
+                    break
+        if entry is None:
+            entry = _wait_for_any(
+                driver,
+                _report_menu_locators(),
+                timeout,
+                "the Report post menu item",
+            )
         if not _tap_element(driver, entry, log):
             raise FacebookAutomationError(
                 "the Report post menu item could not be tapped"
@@ -879,6 +1124,15 @@ def report_post(
                 + _visible_label_suffix(driver)
             )
 
+        # The Reel flow ends on a "Terima kasih sudah memberi tahu kami"
+        # screen with a Done/Selesai button; close it so the next action starts
+        # from the reel, not a stale report sheet.
+        _tap_optional(
+            driver,
+            _report_done_locators(),
+            min(timeout, 3.0),
+            log,
+        )
         log.info("Facebook: report submitted (%s)", status)
         return EngagementResult(url, "report", status, _element_text(confirmation))
     except FacebookAutomationError:
@@ -937,6 +1191,34 @@ def _normalize_target_url(target_url: str) -> str:
         )
     if parts.scheme == "fb" and not (parts.netloc or parts.path):
         raise ValueError("target_url must be a valid fb:// deep link")
+
+    # Shared Facebook links often carry ``?locale=xx_YY``. Passing that to the
+    # app can switch the UI to another language (or open a webview), while the
+    # comment/reply locators only know English and Indonesian labels.
+    if parts.scheme in {"http", "https"}:
+        host = parts.netloc.lower().split(":", 1)[0]
+        if host == "facebook.com" or host.endswith(".facebook.com"):
+            pairs = parse_qsl(parts.query, keep_blank_values=True)
+            filtered = [
+                (key, value)
+                for key, value in pairs
+                if key.lower() != "locale"
+            ]
+            path = parts.path
+            # Facebook app links expect /photo/ (with the slash); shared links
+            # copied from the web are sometimes /photo?... and fail to open.
+            if path == "/photo":
+                path = "/photo/"
+            if len(filtered) != len(pairs) or path != parts.path:
+                url = urlunsplit(
+                    (
+                        parts.scheme,
+                        parts.netloc,
+                        path,
+                        urlencode(filtered, doseq=True),
+                        parts.fragment,
+                    )
+                )
     return url
 
 
@@ -959,21 +1241,79 @@ def _normalize_comment_text(comment_text: str) -> str:
 #: Indonesian variants cover the app in Bahasa Indonesia; unknown reasons can
 #: still be passed as an exact on-screen label.
 _REPORT_REASON_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "spam": ("Spam",),
-    "harassment": ("Harassment", "Pelecehan", "Perundungan", "Bullying"),
+    # The Reel report sheet has no plain "Spam" option; "I don't want to see
+    # this" is its closest safe choice and is labelled as a report.
+    "spam": (
+        "Spam",
+        "Saya tidak ingin melihat ini",
+        "I don't want to see this",
+    ),
+    "harassment": (
+        "Harassment",
+        "Pelecehan",
+        "Perundungan",
+        "Bullying",
+        "Perundungan (bullying), pelecehan, atau kekerasan",
+        "Bullying, harassment or violence",
+    ),
     "false_information": (
         "False information",
         "Informasi palsu",
         "Berita palsu",
+        "Penipuan, penggelapan, atau informasi palsu",
+        "Penipuan, pengelupan, atau informasi palsu",
+        "Scam, fraud or false information",
     ),
-    "scam": ("Scam", "Penipuan", "Fraud"),
-    "hate_speech": ("Hate speech", "Ujaran kebencian"),
-    "violence": ("Violence", "Kekerasan"),
-    "nudity": ("Nudity", "Ketelanjangan", "Konten seksual"),
+    "scam": (
+        "Scam",
+        "Penipuan",
+        "Fraud",
+        "Penipuan, penggelapan, atau informasi palsu",
+        "Penipuan, pengelupan, atau informasi palsu",
+    ),
+    "hate_speech": (
+        "Hate speech",
+        "Ujaran kebencian",
+        # The Reel report sheet has no separate "Hate speech" entry; this is
+        # the corresponding option.
+        "Konten kekerasan, kebencian, atau mengganggu",
+        "Violent, hateful or disturbing content",
+    ),
+    "violence": (
+        "Violence",
+        "Kekerasan",
+        "Konten kekerasan, kebencian, atau mengganggu",
+        "Violent, hateful or disturbing content",
+    ),
+    "nudity": (
+        "Nudity",
+        "Ketelanjangan",
+        "Konten seksual",
+        "Konten dewasa",
+        "Adult content",
+    ),
     "i_dont_like": (
         "I don't like this",
+        "I don't want to see this",
         "Saya tidak menyukai ini",
         "Tidak menyukai",
+        "Saya tidak ingin melihat ini",
+    ),
+    "self_harm": (
+        "Bunuh diri atau melukai diri sendiri",
+        "Suicide or self-injury",
+    ),
+    "under_18": (
+        "Masalah yang melibatkan seseorang berusia di bawah 18 tahun",
+        "Someone under 18",
+    ),
+    "illegal_goods": (
+        "Menjual atau mempromosikan barang terlarang",
+        "Selling or promoting restricted items",
+    ),
+    "intellectual_property": (
+        "Kekayaan intelektual",
+        "Intellectual property",
     ),
 }
 
@@ -1069,6 +1409,13 @@ def _wake_device(driver: Any, logger: logging.Logger) -> None:
     device still reports Facebook as foreground but has no visible UI, which
     used to surface as ``waiting for the post composer`` only on some slots.
     """
+
+    unlock = getattr(driver, "unlock", None)
+    if callable(unlock):
+        try:
+            unlock()
+        except Exception:
+            logger.debug("Appium unlock() failed", exc_info=True)
 
     press = getattr(driver, "press_keycode", None)
     if callable(press):
@@ -1234,6 +1581,41 @@ def _wait_for_any(
             raise FacebookAutomationError(
                 f"Timed out after {timeout:.0f}s waiting for {description}"
             )
+        time.sleep(POLL_INTERVAL)
+
+
+def _find_enabled(driver: Any, locators: Sequence[Locator]) -> Any:
+    """Like :func:`_find_displayed`, but skip disabled controls."""
+
+    for by, value in locators:
+        try:
+            elements = driver.find_elements(by, value)
+        except Exception:
+            continue
+        for element in elements:
+            try:
+                if element.is_displayed() and element.is_enabled():
+                    return element
+            except Exception:
+                continue
+    return None
+
+
+def _wait_for_enabled(
+    driver: Any,
+    locators: Sequence[Locator],
+    timeout: float,
+    description: str,
+) -> Any:
+    """Wait for an enabled control, e.g. the Send button after typing."""
+
+    deadline = time.monotonic() + timeout
+    while True:
+        element = _find_enabled(driver, locators)
+        if element is not None:
+            return element
+        if time.monotonic() >= deadline:
+            return None
         time.sleep(POLL_INTERVAL)
 
 
@@ -1894,6 +2276,21 @@ def _tap_ratio(
     return _tap_point(driver, x, y, logger)
 
 
+def _tap_center(driver: Any, element: Any, logger: logging.Logger) -> bool:
+    """Tap an element's centre with a real touch gesture (not click())."""
+
+    try:
+        location = element.location
+        size = element.size
+        x = int(location["x"] + size["width"] / 2)
+        y = int(location["y"] + size["height"] / 2)
+    except Exception:
+        return False
+    if x <= 0 or y <= 0:
+        return False
+    return _tap_point(driver, x, y, logger)
+
+
 def _tap_element(driver: Any, element: Any, logger: logging.Logger) -> bool:
     """Tap *element*, falling back to a centre-of-bounds gesture."""
 
@@ -2214,10 +2611,24 @@ def _submit_comment(driver: Any, editor: Any, logger: logging.Logger) -> str:
     editor. The caller then raises instead of reporting a false success.
     """
 
-    button = _find_displayed(driver, _send_button_locators())
-    if button is not None and _tap_element(driver, button, logger):
-        logger.info("Facebook: tapped the send button (%s)", _element_text(button))
-        return _element_text(button)
+    button = _wait_for_enabled(
+        driver,
+        _send_button_locators(),
+        3.0,
+        "the send button",
+    )
+    if button is not None:
+        label = _element_text(button)
+        if _tap_element(driver, button, logger):
+            logger.info("Facebook: tapped the send button (%s)", label)
+        if _comment_sent(driver, editor, logger):
+            return label
+        # The accessibility click can be ignored by Facebook's custom button;
+        # a real coordinate tap is the reliable send.
+        if _tap_center(driver, button, logger):
+            logger.info("Facebook: tapped the send button by coordinates")
+            if _comment_sent(driver, editor, logger):
+                return label
 
     # On the inline video/photo comment bar the keyboard's enter key sends the
     # comment; the right side of that bar is the reaction/smiley area, so a
@@ -2778,7 +3189,28 @@ def _comment_button_locators() -> List[Locator]:
             "Lihat semua komentar",
         )
     ) + _contains_label_locators(
-        ("View comments", "Lihat komentar", "Lihat semua komentar")
+        (
+            "View comments",
+            "Lihat komentar",
+            "Lihat semua komentar",
+            # Facebook labels the action with its count, e.g.
+            # "Komentar, 4 komentar" / "Comment, 4 comments".
+            "Komentar",
+            "Comment",
+            # Reels label the action with a lowercase count: "382 komentar".
+            "komentar",
+            "comment",
+        )
+    )
+
+
+def _reel_suggestion_close_locators() -> List[Locator]:
+    """The X on the "SELANJUTNYA" (next reel) suggestion pill."""
+
+    return _exact_label_locators(
+        ("Tutup pill", "Close pill", "Tutup saran", "Close suggestion")
+    ) + _contains_label_locators(
+        ("Tutup pill", "Close pill")
     )
 
 
@@ -2838,7 +3270,22 @@ def _report_menu_locators() -> List[Locator]:
     """The "Report post"/"Laporkan postingan" entry in the overflow menu."""
 
     return _exact_label_locators(
-        ("Report post", "Laporkan postingan", "Report post to Facebook")
+        (
+            "Report post",
+            "Laporkan postingan",
+            "Report post to Facebook",
+            "Cari dukungan atau laporkan reel",
+            "Find support or report reel",
+            "Report reel",
+            "Laporkan reel",
+        )
+    ) + _contains_label_locators(
+        (
+            "laporkan reel",
+            "report reel",
+            "dukungan atau laporkan",
+            "report post",
+        )
     )
 
 
@@ -2889,9 +3336,21 @@ def _report_confirmation_locators() -> List[Locator]:
             "We've received your report",
             "Report sent",
             "Terima kasih telah melaporkan",
+            "Terima kasih sudah memberi tahu kami",
+            "Thanks for letting us know",
             "Laporan terkirim",
             "Laporan Anda telah dikirim",
         )
+    )
+
+
+def _report_done_locators() -> List[Locator]:
+    """The Done/Selesai button that closes the report confirmation."""
+
+    return _exact_label_locators(
+        ("Done", "Selesai", "Close", "Tutup")
+    ) + _contains_label_locators(
+        ("Selesai, tutup laporan", "Done, close report", "Close report")
     )
 
 
@@ -2906,3 +3365,512 @@ def _report_already_locators() -> List[Locator]:
             "Anda sudah melaporkan",
         )
     )
+
+
+# ----------------------------------------------------------------------
+# Profile switcher ("Akun lainnya" / "Other accounts")
+# ----------------------------------------------------------------------
+#: Header button that opens the navigation drawer on layouts with a hamburger.
+_MENU_BUTTON_LABELS = ("Menu", "Navigasi", "Navigation")
+#: Top-left entry on layouts that show the avatar instead of the hamburger.
+_PROFILE_AVATAR_LABELS = ("Buka profil", "Buka Profil", "Open profile")
+#: Chevron next to the profile name ("Buka pengalih profil, 6 notifikasi").
+_SWITCHER_CHEVRON_HINTS = ("Buka pengalih profil", "Switch profile")
+#: Row that opens the account list from the switcher sheet.
+_OTHER_ACCOUNTS_HINTS = (
+    "Akun lainnya",
+    "Other accounts",
+    "See all profiles",
+    "Lihat semua profil",
+)
+#: Splash shown while the app logs into the selected profile.
+_LOGIN_BANNER_HINTS = ("Login sebagai", "Logging in as")
+#: Row that adds/logs into another profile; its presence proves the account
+#: list sheet is open, and its top edge bounds the profile rows.
+_ACCOUNT_ADD_HINTS = (
+    "login ke akun lain",
+    "log in to another account",
+    "tambahkan akun",
+    "add account",
+    "add another account",
+)
+#: Title of the account list sheet (used by the fallback geometry check).
+_ACCOUNT_LIST_TITLE_HINTS = ("akun lainnya", "other accounts")
+
+#: Labels of non-profile rows in the account list (buttons, not accounts).
+_ACCOUNT_ROW_SKIP = (
+    "tutup",
+    "close",
+    "kembali",
+    "back",
+    "login",
+    "log in",
+    "masuk",
+    "keluar",
+    "log out",
+    "tambahkan",
+    "add account",
+    "buat halaman",
+    "create page",
+    "buka pengaturan",
+    "manage accounts",
+    "kelola akun",
+)
+#: ", 3 notifikasi" / ", 3 notifications" badge appended to a row label.
+_ACCOUNT_BADGE_SUFFIX = re.compile(r",\s*\d+\s+\S.*$")
+_BOUNDS_PATTERN = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def _normalize_account(account: str) -> str:
+    """Validate the profile name requested by the caller."""
+
+    if not isinstance(account, str):
+        raise ValueError("account must be a string")
+    value = " ".join(account.split())
+    if len(value) > 120:
+        raise ValueError("account must be at most 120 characters")
+    return value or "next"
+
+
+def _parse_bounds(value: str) -> Optional[Tuple[int, int, int, int]]:
+    match = _BOUNDS_PATTERN.search(value or "")
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+
+
+def _node_label(node: Any) -> str:
+    return (
+        (node.get("content-desc") or "").strip()
+        or (node.get("text") or "").strip()
+    )
+
+
+def _account_list_anchor(root: Any) -> Optional[Tuple[int, int]]:
+    """Return ``(top, bottom)`` of the row that proves the account list is open.
+
+    Prefers the "Login ke akun lain" / "Add another account" row. When the
+    phone has no free account slot that row is missing, so fall back to the
+    sheet header: a non-clickable "Akun lainnya" title plus the back arrow.
+    Returns ``None`` when the current screen is not the account list - this is
+    what keeps the feed/drawer from being parsed as a list of profiles.
+    """
+
+    add_row = None
+    title = None
+    back = None
+    for node in root.iter():
+        label = _node_label(node).lower()
+        if not label:
+            continue
+        bounds = _parse_bounds(node.get("bounds") or "")
+        if bounds is None:
+            continue
+        if add_row is None and any(
+            label.startswith(hint) for hint in _ACCOUNT_ADD_HINTS
+        ):
+            add_row = bounds
+        elif (
+            title is None
+            and node.get("clickable") != "true"
+            and any(label.startswith(hint) for hint in _ACCOUNT_LIST_TITLE_HINTS)
+        ):
+            title = bounds
+        elif (
+            back is None
+            and node.get("clickable") == "true"
+            and label in {"kembali", "back"}
+        ):
+            back = bounds
+
+    if add_row is not None:
+        # Profile rows sit above the "add account" row.
+        return (0, add_row[1])
+    if (
+        title is not None
+        and back is not None
+        and back[0] < title[0]
+        and abs(back[1] - title[1]) <= 200
+    ):
+        # No free account slot: the rows start below the sheet title.
+        return (title[3], 10**6)
+    return None
+
+
+def parse_account_rows(source: str) -> List[Dict[str, Any]]:
+    """Return the profile rows of the "Akun lainnya" screen, in visual order.
+
+    Each row is a clickable ``ViewGroup`` labelled ``"<Name>, 3 notifikasi"``
+    (the badge suffix is optional), with the profile name also present as a
+    child text node. The page source is parsed instead of querying elements so
+    the caller keeps the row order and can tap the exact coordinates.
+
+    The screen is validated first (see :func:`_account_list_anchor`): on the
+    feed, the drawer or the switcher sheet the function returns an empty list
+    instead of mistaking buttons for profiles.
+
+    Args:
+        source: XML page source from ``driver.page_source``.
+
+    Returns:
+        A list of ``{"name": str, "desc": str, "bounds": (x1, y1, x2, y2)}``.
+
+    Raises:
+        FacebookAutomationError: *source* is not a valid page source.
+    """
+
+    try:
+        root = ElementTree.fromstring(source)
+    except ElementTree.ParseError as exc:
+        raise FacebookAutomationError(
+            f"invalid page source while reading accounts: {exc}"
+        ) from exc
+
+    anchor = _account_list_anchor(root)
+    if anchor is None:
+        return []
+    top_limit, bottom_limit = anchor  # rows must sit inside this y-range
+
+    rows: List[Dict[str, Any]] = []
+    for node in root.iter():
+        if node.get("clickable") != "true":
+            continue
+        desc = (node.get("content-desc") or "").strip()
+        if not desc:
+            continue
+        name = _ACCOUNT_BADGE_SUFFIX.sub("", desc).strip()
+        if not name:
+            continue
+        lowered = name.lower()
+        if any(
+            lowered.startswith(prefix) or prefix in lowered
+            for prefix in _ACCOUNT_ROW_SKIP
+        ):
+            continue
+        bounds = _parse_bounds(node.get("bounds") or "")
+        if bounds is None:
+            continue
+        if not (top_limit <= bounds[1] and bounds[3] <= bottom_limit):
+            continue
+        rows.append({"name": name, "desc": desc, "bounds": bounds})
+    rows.sort(key=lambda row: (row["bounds"][1], row["bounds"][0]))
+    return rows
+
+
+def _description_prefix_locators(prefixes: Sequence[str]) -> List[Locator]:
+    return [
+        (
+            BY_ANDROID_UIAUTOMATOR,
+            "new UiSelector().descriptionStartsWith("
+            f'"{_escape_uiautomator(prefix)}")',
+        )
+        for prefix in prefixes
+    ]
+
+
+def _read_active_profile(driver: Any) -> str:
+    """Read the signed-in profile name from the switcher sheet.
+
+    The first profile row of that sheet is the account Facebook is logged in
+    as; the row is used only to know where the rotation for ``"next"`` starts,
+    so an empty result is fine (the caller falls back to the first list row).
+    """
+
+    try:
+        source = driver.page_source
+        root = ElementTree.fromstring(source)
+    except Exception:
+        return ""
+
+    labels = [
+        _node_label(node).lower()
+        for node in root.iter()
+        if _node_label(node)
+    ]
+    if not any(
+        label.startswith(hint.lower())
+        for label in labels
+        for hint in _OTHER_ACCOUNTS_HINTS
+    ):
+        return ""  # not the switcher sheet
+
+    for node in root.iter():
+        if node.get("clickable") != "true":
+            continue
+        desc = (node.get("content-desc") or "").strip()
+        if not desc:
+            continue
+        name = _ACCOUNT_BADGE_SUFFIX.sub("", desc).strip()
+        if not name:
+            continue
+        lowered = name.lower()
+        if any(
+            lowered.startswith(prefix) or prefix in lowered
+            for prefix in _ACCOUNT_ROW_SKIP
+        ):
+            continue
+        # The profile card exposes the name as a child text node; the header
+        # buttons ("Menu", "Buka profil") have no such child.
+        children = {
+            (child.get("text") or "").strip()
+            for child in node.iter()
+            if child is not node
+        }
+        if name in children:
+            return name
+    return ""
+
+
+#: Header entries that expose the navigation drawer / profile chevron.
+_DRAWER_ENTRY_LABELS = _MENU_BUTTON_LABELS + _PROFILE_AVATAR_LABELS
+
+
+def _is_foreground(driver: Any, package: str) -> bool:
+    """Best-effort foreground check (True when the state cannot be read)."""
+
+    query = getattr(driver, "query_app_state", None)
+    if not callable(query):
+        return True
+    try:
+        return query(package) == 4  # RUNNING_IN_FOREGROUND
+    except Exception:
+        return True
+
+
+def _find_drawer_entry(driver: Any) -> Any:
+    """Return the hamburger or the profile avatar, whichever is on screen."""
+
+    return _find_displayed(
+        driver, _exact_label_locators(_DRAWER_ENTRY_LABELS)
+    )
+
+
+def _open_account_list(
+    driver: Any,
+    timeout: float,
+    low: float,
+    high: float,
+    logger: logging.Logger,
+    package: str = FACEBOOK_PACKAGE,
+) -> str:
+    """Open the account list sheet and return the active profile name.
+
+    The sheet is opened through the switcher (menu/avatar -> chevron -> "Akun
+    lainnya"); the name of the signed-in profile is read on the way so
+    ``"next"`` can rotate from the right starting point.
+
+    Facebook sometimes lands on a full-screen Reel/video player, which has
+    neither the hamburger nor the avatar. The flow then reopens the feed with
+    an ``fb://feed`` deep link, falls back to the Home tab, and finally to one
+    Back press before giving up with an actionable error.
+    """
+
+    if parse_account_rows(driver.page_source):
+        logger.debug("Facebook: the account list is already open")
+        return ""
+
+    activity = getattr(driver, "current_activity", "") or ""
+    if "loggedout" in activity.lower():
+        raise FacebookAutomationError(
+            "Facebook is showing the logged-out profile picker; open the app "
+            "and tap a profile to sign in, then retry"
+        )
+
+    entry = _find_drawer_entry(driver)
+    if entry is None and not _is_foreground(driver, package):
+        # The app may have been closed (e.g. by the dashboard's "Close apps").
+        logger.info("Facebook: app is not in front; bringing it back")
+        try:
+            driver.activate_app(package)
+            _wait_for_foreground(driver, package, min(timeout, 10.0), logger)
+        except Exception:
+            logger.debug("could not activate Facebook", exc_info=True)
+        _pause(low, high, logger, "reopening Facebook")
+        entry = _find_drawer_entry(driver)
+
+    if entry is None:
+        # Full-screen Reels/videos have no header. A deep link to the feed is
+        # the most reliable way back and, unlike Back, it never leaves the app
+        # (Back would close Facebook and a cold start can show the logged-out
+        # profile picker).
+        logger.info("Facebook: no header on screen; reopening the feed")
+        try:
+            _return_to_feed(driver, package, low, high, logger)
+        except Exception:
+            logger.debug("fb://feed deep link failed", exc_info=True)
+        entry = _wait_for_any(
+            driver,
+            _exact_label_locators(_DRAWER_ENTRY_LABELS),
+            min(timeout, 15.0),
+            "Facebook menu/avatar",
+            required=False,
+        )
+
+    if entry is None and _tap_home_tab(driver, logger):
+        _pause(low, high, logger, "opening the home feed")
+        entry = _wait_for_any(
+            driver,
+            _exact_label_locators(_DRAWER_ENTRY_LABELS),
+            min(timeout, 10.0),
+            "Facebook menu/avatar",
+            required=False,
+        )
+
+    if entry is None:
+        raise FacebookAutomationError(
+            "could not find the Facebook menu/avatar; open the Facebook app on "
+            "the feed (and make sure a profile is signed in) then retry"
+        )
+
+    entry.click()
+    _pause(low, high, logger, "opening the menu")
+
+    chevron = _wait_for_any(
+        driver,
+        _description_prefix_locators(_SWITCHER_CHEVRON_HINTS),
+        timeout,
+        "profile switcher chevron",
+    )
+    chevron.click()
+    _pause(low, high, logger, "opening the profile switcher")
+
+    active = _read_active_profile(driver)
+    if active:
+        logger.info("Facebook: active profile is %r", active)
+
+    other = _wait_for_any(
+        driver,
+        _description_prefix_locators(_OTHER_ACCOUNTS_HINTS),
+        timeout,
+        "'Akun lainnya' entry",
+    )
+    other.click()
+    _pause(low, high, logger, "opening the account list")
+    return active
+
+
+def _wait_for_account_rows(
+    driver: Any, timeout: float, logger: logging.Logger
+) -> List[Dict[str, Any]]:
+    """Wait until the "Akun lainnya" sheet lists at least one profile."""
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            rows = parse_account_rows(driver.page_source)
+        except Exception:
+            rows = []
+            logger.debug("Could not read the account list", exc_info=True)
+        if rows:
+            return rows
+        if time.monotonic() >= deadline:
+            raise FacebookAutomationError(
+                "the 'Akun lainnya' list stayed empty"
+            )
+        time.sleep(POLL_INTERVAL)
+
+
+def _pick_account_row(
+    rows: Sequence[Dict[str, Any]], target: str, active: str = ""
+) -> Dict[str, Any]:
+    """Choose the row to tap: the profile after *active*, or *target* by name.
+
+    ``"next"`` rotates through every signed-in profile: it looks the active
+    profile up in the list and takes the following row (wrapping to the first).
+    Taking a fixed row 2 would bounce between the first two accounts forever.
+    """
+
+    if target == "next":
+        if len(rows) < 2:
+            raise FacebookAutomationError(
+                "only one profile is signed in; nothing to switch to"
+            )
+        lowered = [row["name"].lower() for row in rows]
+        try:
+            index = lowered.index(active.lower()) if active else 0
+        except ValueError:
+            index = 0
+        if index == 0:
+            # Facebook sorts this sheet as [active profile, then the others by
+            # most recent use], so the row right below the active one is the
+            # account used last: taking it would bounce between two profiles
+            # forever. The last row is the least recently used account, which
+            # makes "next" rotate through every signed-in profile.
+            return rows[-1]
+        return rows[(index + 1) % len(rows)]
+
+    wanted = target.lower()
+    for row in rows:
+        if row["name"].lower() == wanted:
+            return row
+    for row in rows:
+        if wanted in row["name"].lower():
+            return row
+    available = ", ".join(row["name"] for row in rows) or "none"
+    raise FacebookAutomationError(
+        f"profile {target!r} is not signed in on this phone; available: {available}"
+    )
+
+
+def _close_account_sheet(driver: Any, logger: logging.Logger) -> None:
+    """Close the switcher sheet (best effort) without leaving the app."""
+
+    close = _find_displayed(
+        driver, _exact_label_locators(("Tutup", "Close"))
+    )
+    if close is not None and _tap_element(driver, close, logger):
+        return
+    try:
+        driver.back()
+    except Exception:
+        logger.debug("Could not close the account sheet", exc_info=True)
+
+
+def _login_banner_name(driver: Any) -> str:
+    """Read the profile name from the "Login sebagai <Name>..." splash."""
+
+    for hint in _LOGIN_BANNER_HINTS:
+        locator = (
+            BY_ANDROID_UIAUTOMATOR,
+            "new UiSelector().textContains("
+            f'"{_escape_uiautomator(hint)}")',
+        )
+        try:
+            elements = driver.find_elements(*locator)
+        except Exception:
+            continue
+        for element in elements:
+            text = _element_text(element)
+            if not text:
+                continue
+            name = text[len(hint):].strip(" .…")
+            if name:
+                return name
+    return ""
+
+
+def _wait_for_login_banner(
+    driver: Any, timeout: float, logger: logging.Logger
+) -> str:
+    """Wait for the splash that names the profile being activated.
+
+    Returns the confirmed profile name, or an empty string when the app does
+    not show the splash (fast switches on warm sessions).
+    """
+
+    deadline = time.monotonic() + timeout
+    confirmed = ""
+    while True:
+        try:
+            name = _login_banner_name(driver)
+        except Exception:
+            name = ""
+            logger.debug("Could not read the login splash", exc_info=True)
+        if name:
+            confirmed = name
+            break
+        if time.monotonic() >= deadline:
+            logger.debug("Facebook: login splash not seen; assuming the switch worked")
+            break
+        time.sleep(POLL_INTERVAL)
+    return confirmed

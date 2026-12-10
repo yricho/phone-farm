@@ -1,4 +1,4 @@
-"""X (Twitter) adapter: follow, text post and reply."""
+"""X (Twitter) adapter: follow, text post and comment."""
 
 from __future__ import annotations
 
@@ -35,10 +35,12 @@ class XPlatform(PlatformAdapter):
             "comment": ("url", "text"),
             "like": ("url",),
             "save": ("url",),
-            "reply": ("url", "text"),
         },
         notes="Post teks maksimal 280 karakter (akun gratis).",
     )
+
+    #: Best effort: the X app handles its own web home link.
+    home_links = ("https://x.com/home",)
     post_max_chars = 280
     comment_max_chars = 280
 

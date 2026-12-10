@@ -1,11 +1,16 @@
 (() => {
   "use strict";
 
+  // Durasi aktivitas manusia yang ditawarkan tombol cepat (menit).
+  const HUMAN_MINUTES = [5, 10, 15, 30, 60];
+  const HUMAN_MINUTES_KEY = "gads.human.minutes";
+
   const ACTION_FIELDS = {
     follow: ["username"],
     post: ["text"],
     comment: ["url", "text"],
     report: ["url", "reason"],
+    switch: ["account"],
   };
 
   // Mirror of platforms/platform_catalog(); keeps the selector usable while
@@ -20,8 +25,10 @@
         post: ["text"],
         comment: ["url", "text"],
         report: ["url", "reason"],
+        switch: ["account"],
       },
-      notes: "Teks post dan report postingan didukung.",
+      notes:
+        "Teks post dan report postingan didukung. Switch akun memakai menu profil Facebook di HP.",
     },
     {
       key: "instagram",
@@ -80,6 +87,7 @@
     setupLoaded: false,
     setupDirty: false,
     notifiedJobs: new Set(),
+    toastedJobs: new Set(),
     jobsInitialized: false,
     latency: null,
     // Console V3 (grid view). V2 stays the default; both share /api/status.
@@ -132,6 +140,8 @@
     targetSelect: $("target-select"),
     usernameWrap: $("field-username-wrap"),
     username: $("field-username"),
+    accountWrap: $("field-account-wrap"),
+    account: $("field-account"),
     urlWrap: $("field-url-wrap"),
     url: $("field-url"),
     reasonWrap: $("field-reason-wrap"),
@@ -149,7 +159,7 @@
     pause: $("log-pause"),
     clear: $("log-clear"),
     clock: $("server-clock"),
-    toast: $("toast"),
+    toasts: $("toasts"),
     livePanel: $("screen-panel"),
     liveTitle: $("screen-panel-title"),
     liveSubtitle: $("screen-panel-subtitle"),
@@ -182,7 +192,6 @@
     limitComment: $("limit-comment"),
     limitLike: $("limit-like"),
     limitSave: $("limit-save"),
-    limitReply: $("limit-reply"),
     limitReport: $("limit-report"),
     limitsSave: $("limits-save"),
     limitsReset: $("limits-reset"),
@@ -386,15 +395,50 @@
     );
   }
 
-  let toastTimer = null;
-  function toast(message, tone) {
-    els.toast.textContent = message;
-    els.toast.className = "toast" + (tone ? ` toast-${tone}` : "");
-    els.toast.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      els.toast.hidden = true;
-    }, 4500);
+  // Toasts stack: several jobs can fail between two status polls, so each
+  // message gets its own card instead of overwriting the previous one.
+  const MAX_TOASTS = 4;
+  const TOAST_MS = { bad: 12000, warn: 8000, ok: 4500 };
+
+  function removeToast(node) {
+    if (!node || !node.isConnected) return;
+    node.remove();
+  }
+
+  function toast(message, tone, options) {
+    if (!els.toasts) return null;
+    const opts = options || {};
+    const node = element("div", "toast" + (tone ? ` toast-${tone}` : ""));
+    node.setAttribute("role", tone === "bad" ? "alert" : "status");
+    if (opts.title) node.append(element("strong", "toast-title", opts.title));
+    node.append(element("span", "toast-text", String(message)));
+    const close = element("button", "toast-close", "×");
+    close.type = "button";
+    close.setAttribute("aria-label", "Tutup notifikasi");
+    node.append(close);
+
+    let timer = null;
+    const dismiss = () => {
+      clearTimeout(timer);
+      removeToast(node);
+    };
+    close.addEventListener("click", dismiss);
+    if (opts.onClick) {
+      node.addEventListener("click", (event) => {
+        if (event.target === close) return;
+        opts.onClick();
+      });
+      node.classList.add("toast-clickable");
+      node.title = opts.hint || "";
+    }
+
+    els.toasts.append(node);
+    while (els.toasts.childElementCount > MAX_TOASTS) {
+      els.toasts.firstElementChild.remove();
+    }
+    const duration = opts.duration ?? TOAST_MS[tone] ?? 4500;
+    if (duration > 0) timer = setTimeout(dismiss, duration);
+    return node;
   }
 
   function setOnline(online) {
@@ -1837,7 +1881,6 @@
     els.limitComment.value = limits.comment ?? 0;
     els.limitLike.value = limits.like ?? 0;
     els.limitSave.value = limits.save ?? 0;
-    els.limitReply.value = limits.reply ?? 0;
     els.limitReport.value = limits.report ?? 0;
 
     const totals = data.totals || {};
@@ -1876,6 +1919,46 @@
     }
   }
 
+  /** Number of failed items reported by a finished job (0 when unknown). */
+  function jobFailureCount(job) {
+    const progress = job && job.progress;
+    if (progress && Number(progress.failed) > 0) return Number(progress.failed);
+    return 0;
+  }
+
+  /**
+   * Surface a finished job's error message as a toast.
+   *
+   * A job counts as failed when the worker marks it `failed` (nothing worked,
+   * or the job itself raised) or when it finished with failed items/devices
+   * (`1 ok, 1 failed`). Cancellations by the operator are not errors.
+   */
+  function jobResultToast(job) {
+    if (!job || !job.id || state.toastedJobs.has(job.id)) return;
+    if (!["succeeded", "failed", "cancelled"].includes(job.status)) return;
+    state.toastedJobs.add(job.id);
+    if (job.status === "cancelled") return;
+
+    const failures = jobFailureCount(job);
+    const failed = job.status === "failed" || failures > 0;
+    if (!failed) return;
+
+    const summary = job.message || job.label || "Job gagal";
+    toast(summary, "bad", {
+      title: `${job.id} · ${job.label || job.type || "job"}`,
+      // Failures stay a bit longer than confirmations, then fade on their own;
+      // the close button and the 4-card cap keep the corner readable.
+      duration: 30000,
+      onClick: () => {
+        const item = document.getElementById(`job-${job.id}`);
+        if (item && typeof item.scrollIntoView === "function") {
+          item.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
+      },
+      hint: "Klik untuk melihat job di daftar.",
+    });
+  }
+
   function maybeNotify(job) {
     if (!job || !["succeeded", "failed", "cancelled"].includes(job.status)) {
       return;
@@ -1896,13 +1979,27 @@
 
   function renderJobs(jobs) {
     els.jobs.replaceChildren();
+    // Jobs already present on the first render are history: never toast them,
+    // otherwise reloading the dashboard would replay every old failure.
+    if (!state.jobsInitialized) {
+      for (const current of jobs) {
+        state.notifiedJobs.add(current.id);
+        state.toastedJobs.add(current.id);
+      }
+      state.jobsInitialized = true;
+    }
     if (!jobs.length) {
-      if (!state.jobsInitialized) state.jobsInitialized = true;
       els.jobs.append(element("li", "empty", "Belum ada job."));
       return;
     }
+    // Notify for every finished job, not just the ones in the visible slice.
+    for (const job of jobs) {
+      maybeNotify(job);
+      jobResultToast(job);
+    }
     for (const job of jobs.slice(0, 8)) {
       const item = element("li", "job");
+      item.id = `job-${job.id}`;
       const top = element("div", "job-top");
       top.append(element("span", "job-label", job.label));
       top.append(
@@ -1960,16 +2057,6 @@
       }
       if (actions.childNodes.length) item.append(actions);
 
-      if (!state.jobsInitialized) {
-        for (const current of jobs) {
-          if (["succeeded", "failed", "cancelled"].includes(current.status)) {
-            state.notifiedJobs.add(current.id);
-          }
-        }
-        state.jobsInitialized = true;
-      } else {
-        maybeNotify(job);
-      }
       els.jobs.append(item);
     }
   }
@@ -1996,8 +2083,8 @@
     comment: "Comment on post",
     like: "Like post",
     save: "Save / bookmark post",
-    reply: "Reply to post",
     report: "Report post",
+    switch: "Switch account",
   };
 
   function allPlatforms() {
@@ -2045,6 +2132,9 @@
     els.platformSelect.value = state.platform;
   }
 
+  // Actions that run once per phone and therefore make no sense as bulk items.
+  const SINGLE_ONLY_ACTIONS = new Set(["switch"]);
+
   function renderActionOptions() {
     const platform = currentPlatform();
     const actions = platform ? platform.actions : ACTION_FIELDS;
@@ -2052,6 +2142,7 @@
 
     els.actionSelect.replaceChildren();
     for (const action of Object.keys(actions)) {
+      if (state.mode === "bulk" && SINGLE_ONLY_ACTIONS.has(action)) continue;
       els.actionSelect.append(
         new Option(ACTION_LABELS[action] || action, action),
       );
@@ -2067,18 +2158,18 @@
     const bulk = mode === "bulk";
     els.modeSingle.classList.toggle("is-active", !bulk);
     els.modeBulk.classList.toggle("is-active", bulk);
-    renderActionFields();
+    renderActionOptions();
   }
 
   function bulkHintFor(action) {
-    if (action === "comment" || action === "reply") {
+    if (action === "comment") {
       return "Format: https://post-url | teks (satu per baris, maks 200).";
     }
     if (action === "like" || action === "save") {
       return "Satu URL postingan per baris (maks 200 item).";
     }
     if (action === "report") {
-      return "Format: https://post-url | alasan (default: spam; maks 200).";
+      return "Format: https://post-url | alasan (default: Saya tidak ingin melihat ini; maks 200).";
     }
     if (action === "post") {
       return "Satu teks post per baris (maks 200 item).";
@@ -2097,6 +2188,7 @@
     const singleField = (field) => !bulk && fields.includes(field);
 
     els.usernameWrap.hidden = !singleField("username");
+    els.accountWrap.hidden = !singleField("account");
     els.urlWrap.hidden = !singleField("url");
     els.reasonWrap.hidden = !singleField("reason");
     els.textWrap.hidden = !singleField("text");
@@ -2107,17 +2199,9 @@
     els.bulkHint.textContent = bulkHintFor(action);
 
     els.textLabel.textContent =
-      action === "comment"
-        ? "Comment text"
-        : action === "reply"
-          ? "Reply text"
-          : "Post text";
+      action === "comment" ? "Comment text" : "Post text";
     els.text.placeholder =
-      action === "comment"
-        ? "Tulis komentar…"
-        : action === "reply"
-          ? "Tulis balasan…"
-          : "Tulis teks postingan…";
+      action === "comment" ? "Tulis komentar…" : "Tulis teks postingan…";
     syncRandomText();
   }
 
@@ -2499,7 +2583,52 @@
     if (body) body.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
+  function humanMinutesValue() {
+    const select = document.getElementById("human-minutes");
+    const value = Number(select && select.value);
+    return HUMAN_MINUTES.includes(value) ? value : 5;
+  }
+
+  function restoreHumanMinutes() {
+    const select = document.getElementById("human-minutes");
+    if (!select) return;
+    const stored = Number(localStorage.getItem(HUMAN_MINUTES_KEY));
+    if (HUMAN_MINUTES.includes(stored)) select.value = String(stored);
+    select.addEventListener("change", () => {
+      localStorage.setItem(HUMAN_MINUTES_KEY, select.value);
+    });
+  }
+
+  async function startHumanActivity() {
+    const target = (els.targetSelect && els.targetSelect.value) || "all";
+    const minutes = humanMinutesValue();
+    const button = document.getElementById("quick-human");
+    if (button) button.disabled = true;
+    try {
+      const job = await api("/api/human", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target, minutes }),
+      });
+      els.hint.classList.remove("hint-error");
+      els.hint.textContent = `Job ${job.id}: ${job.label}`;
+      toast(
+        `Job ${job.id} masuk antrean: aktivitas manusia ${minutes} menit.`,
+        "ok",
+      );
+      await refreshStatus();
+    } catch (error) {
+      toast(`Aktivitas manusia gagal: ${error.message}`, "bad");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
   function applyQuickAction(action) {
+    if (action === "human") {
+      startHumanActivity();
+      return;
+    }
     if (action === "live") {
       const device =
         currentDevice(state.liveUdid) ||
@@ -2695,7 +2824,7 @@
       if (action === "follow") params.username = els.username.value.trim();
       const randomText = randomTextActive();
       if (action === "post" && !randomText) params.text = els.text.value;
-      if (action === "comment" || action === "reply") {
+      if (action === "comment") {
         params.url = els.url.value.trim();
         params.text = els.text.value;
       }
@@ -2705,6 +2834,9 @@
       }
       if (action === "like" || action === "save") {
         params.url = els.url.value.trim();
+      }
+      if (action === "switch") {
+        params.account = els.account.value.trim() || "next";
       }
       payload = {
         platform: state.platform,
@@ -2935,7 +3067,6 @@
       comment: Number(els.limitComment.value || 0),
       like: Number(els.limitLike.value || 0),
       save: Number(els.limitSave.value || 0),
-      reply: Number(els.limitReply.value || 0),
       report: Number(els.limitReport.value || 0),
     };
     els.limitsSave.disabled = true;
@@ -3319,6 +3450,7 @@
   renderActionFields();
   restoreTheme();
   restoreScreenSize();
+  restoreHumanMinutes();
   restoreConsolePreferences();
   refreshAutomation();
   tick();

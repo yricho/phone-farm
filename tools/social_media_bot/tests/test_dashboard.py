@@ -150,11 +150,6 @@ def fake_actions():
             "comment_text": text,
             "status": "commented",
         },
-        "reply": lambda driver, url, text: {
-            "target_url": url,
-            "reply_text": text,
-            "status": "replied",
-        },
         "report": lambda driver, url, reason: {
             "target_url": url,
             "reason": reason,
@@ -412,21 +407,32 @@ class DashboardStateTests(unittest.TestCase):
         )
         self.assertEqual(self.bot.run_calls, [])
 
-    def test_reply_action_on_one_device(self):
+    def test_comment_action_on_one_device(self):
         self.bot.connect_devices(self.rack)
         url = "https://www.facebook.com/photo/?fbid=123"
 
         job = self.state.submit_action(
-            "reply", "d1", {"url": url, "text": "Halo"}
+            "comment", "d1", {"url": url, "text": "Halo"}
         )
         done = wait_job(self.state, job["id"])
 
         self.assertEqual(done["status"], "succeeded")
-        self.assertIn("Reply", done["label"])
+        self.assertIn("Comment", done["label"])
         self.assertEqual(
             done["result"]["devices"]["d1"]["result"],
-            {"target_url": url, "reply_text": "Halo", "status": "replied"},
+            {"target_url": url, "comment_text": "Halo", "status": "commented"},
         )
+
+    def test_reply_is_no_longer_an_action(self):
+        """A reply to a post is a comment, so the option was removed."""
+
+        self.bot.connect_devices(self.rack)
+        with self.assertRaises(ValueError):
+            self.state.submit_action(
+                "reply",
+                "d1",
+                {"url": "https://www.facebook.com/photo/?fbid=1", "text": "Halo"},
+            )
 
     def test_action_error_includes_the_ui_dump_in_the_job_message(self):
         actions = fake_actions()
@@ -437,7 +443,7 @@ class DashboardStateTests(unittest.TestCase):
                 "(visible: Write a comment) (UI dump: /tmp/reply.xml, /tmp/reply.png)"
             )
 
-        actions["reply"] = fail
+        actions["comment"] = fail
         state = dashboard.DashboardState(
             self.bot, self.rack, max_workers=2, actions=actions
         )
@@ -445,7 +451,7 @@ class DashboardStateTests(unittest.TestCase):
         self.bot.connect_devices(self.rack)
 
         job = state.submit_action(
-            "reply",
+            "comment",
             "all",
             {"url": "https://www.facebook.com/photo/?fbid=1", "text": "Halo"},
         )
@@ -462,6 +468,153 @@ class DashboardStateTests(unittest.TestCase):
 
         self.assertIn("UI dump: C:\\Temp\\reply.xml", note)
         self.assertLessEqual(len(note), 500)
+
+    def test_action_returns_the_phone_to_the_home_feed(self):
+        self.bot.connect_devices(self.rack)
+        with mock.patch.object(
+            dashboard.PlatformAdapter, "go_home", autospec=True
+        ) as go_home:
+            state = dashboard.DashboardState(
+                self.bot, self.rack, max_workers=1, actions=fake_actions()
+            )
+            self.addCleanup(state.shutdown)
+
+            job = state.submit_action(
+                "comment",
+                "d1",
+                {
+                    "url": "https://www.facebook.com/example/posts/1",
+                    "text": "Halo",
+                },
+            )
+            done = wait_job(state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertEqual(go_home.call_count, 1)
+
+    def test_failed_action_still_returns_the_phone_home(self):
+        actions = fake_actions()
+        actions["comment"] = mock.Mock(side_effect=RuntimeError("boom"))
+        self.bot.connect_devices(self.rack)
+        with mock.patch.object(
+            dashboard.PlatformAdapter, "go_home", autospec=True
+        ) as go_home:
+            state = dashboard.DashboardState(
+                self.bot, self.rack, max_workers=1, actions=actions
+            )
+            self.addCleanup(state.shutdown)
+
+            job = state.submit_action(
+                "comment",
+                "d1",
+                {"url": "https://www.facebook.com/example/posts/1", "text": "Halo"},
+            )
+            done = wait_job(state, job["id"])
+
+        self.assertEqual(done["status"], "failed")
+        self.assertEqual(go_home.call_count, 1)
+
+    def test_bulk_action_returns_home_after_every_item(self):
+        self.bot.connect_devices(self.rack)
+        items = [
+            "https://www.facebook.com/example/posts/1 | Satu",
+            "https://www.facebook.com/example/posts/2 | Dua",
+        ]
+        with mock.patch.object(
+            dashboard.PlatformAdapter, "go_home", autospec=True
+        ) as go_home:
+            state = dashboard.DashboardState(
+                self.bot, self.rack, max_workers=1, actions=fake_actions()
+            )
+            self.addCleanup(state.shutdown)
+
+            job = state.submit_bulk("comment", items, "d1")
+            done = wait_job(state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertEqual(go_home.call_count, 2)
+
+    def test_human_activity_job_reports_its_stats(self):
+        self.bot.connect_devices(self.rack)
+        stats = {
+            "seconds": 300.0,
+            "scrolls": 41,
+            "watches": 9,
+            "backs": 4,
+            "cancelled": False,
+        }
+        with mock.patch.object(
+            dashboard, "human_browse", return_value=stats
+        ) as browse:
+            state = dashboard.DashboardState(
+                self.bot, self.rack, max_workers=1
+            )
+            self.addCleanup(state.shutdown)
+
+            job = state.submit_human("all", 5)
+            self.assertIn("Aktivitas manusia 5 menit", job["label"])
+            done = wait_job(state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertIn("41 scroll", done["message"])
+        self.assertIn("9 tonton", done["message"])
+        self.assertIn("4 back", done["message"])
+        self.assertEqual(browse.call_args.kwargs["seconds"], 300.0)
+        self.assertEqual(
+            browse.call_args.kwargs["package"], "com.facebook.katana"
+        )
+
+    def test_human_activity_is_cancellable(self):
+        self.bot.connect_devices(self.rack)
+        with mock.patch.object(
+            dashboard,
+            "human_browse",
+            return_value={"seconds": 4.0, "cancelled": True},
+        ):
+            state = dashboard.DashboardState(
+                self.bot, self.rack, max_workers=1
+            )
+            self.addCleanup(state.shutdown)
+            job = state.submit_human("d1", 5)
+            state.cancel_job(job["id"])
+            done = wait_job(
+                state,
+                job["id"],
+                statuses=("succeeded", "failed", "cancelled"),
+            )
+
+        self.assertEqual(done["status"], "cancelled")
+
+    def test_human_activity_validation(self):
+        with self.assertRaises(ValueError):
+            self.state.submit_human("ghost", 5)
+        with self.assertRaises(ValueError):
+            self.state.submit_human("all", 0)
+        with self.assertRaises(ValueError):
+            self.state.submit_human("all", 61)
+        with self.assertRaises(ValueError):
+            self.state.submit_human("all", "lima")
+
+    def test_switch_action_reports_the_active_account(self):
+        self.bot.connect_devices(self.rack)
+        actions = fake_actions()
+        actions["switch"] = lambda driver, account: {
+            "account": account,
+            "status": "switched",
+            "from_account": "Jerry Atma",
+            "to_account": "Mira Angelitha",
+        }
+        state = dashboard.DashboardState(
+            self.bot, self.rack, max_workers=2, actions=actions
+        )
+        self.addCleanup(state.shutdown)
+
+        job = state.submit_action("switch", "d1", {"account": "next"})
+        done = wait_job(state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertIn("Switch akun (next)", done["label"])
+        self.assertIn("aktif: Mira Angelitha", done["message"])
 
     def test_report_action_on_one_device(self):
         self.bot.connect_devices(self.rack)
@@ -510,7 +663,7 @@ class DashboardStateTests(unittest.TestCase):
         items = done["result"]["items"]
         self.assertEqual(len(items), 2)
         self.assertEqual(items[0]["params"]["reason"], "spam")
-        self.assertEqual(items[1]["params"]["reason"], "spam")
+        self.assertEqual(items[1]["params"]["reason"], "i_dont_like")
 
     def test_random_text_posts_a_different_text_per_device(self):
         self.bot.connect_devices(self.rack)
@@ -1502,7 +1655,7 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertIn('id="limit-report"', body)
         self.assertIn('id="field-reason-wrap"', body)
         self.assertIn('id="field-reason"', body)
-        self.assertIn('value="spam"', body)
+        self.assertIn('value="i_dont_like"', body)
         self.assertIn('id="health-check"', body)
         self.assertIn('id="notify-enable"', body)
         self.assertIn('id="btn-theme"', body)
@@ -2016,6 +2169,30 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("retryable", body["error"])
 
+    def test_human_endpoint_queues_a_job(self):
+        status, body = self.request_json(
+            "/api/human", "POST", {"target": "all", "minutes": 5}
+        )
+        self.assertEqual(status, 202)
+        self.assertIn("Aktivitas manusia", body["label"])
+
+        status, body = self.request_json(
+            "/api/human", "POST", {"target": "ghost", "minutes": 5}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("error", body)
+
+        status, body = self.request_json(
+            "/api/human", "POST", {"target": "all", "minutes": 0}
+        )
+        self.assertEqual(status, 400)
+
+        status, body = self.request_json(
+            "/api/human", "POST", {"target": "all", "minutes": 60}
+        )
+        self.assertEqual(status, 202)
+        self.assertIn("60 menit", body["label"])
+
     def test_bulk_endpoint_validation(self):
         cases = [
             {"platform": "facebook", "action": "follow", "items": []},
@@ -2061,6 +2238,18 @@ class DashboardHttpTests(unittest.TestCase):
                     "platform": "ghost",
                     "action": "follow",
                     "params": {"username": "x"},
+                },
+            ),
+            (
+                "/api/action",
+                {"platform": "facebook", "action": "switch", "params": {}},
+            ),
+            (
+                "/api/action",
+                {
+                    "platform": "instagram",
+                    "action": "switch",
+                    "params": {"account": "next"},
                 },
             ),
             ("/api/connect", {"udids": "not-a-list"}),

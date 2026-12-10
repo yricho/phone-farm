@@ -1,2 +1,6 @@
 # Windows batch helpers must keep CRLF line endings or cmd.exe may misparse them.
 *.bat text eol=crlf
+
+# macOS/Linux shell helpers must keep LF line endings or bash/zsh break
+# with CRLF ("bad interpreter: /bin/bash^M").
+*.sh text eol=lf

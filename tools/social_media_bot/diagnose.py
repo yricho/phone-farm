@@ -231,13 +231,16 @@ def collect_reports(
     scheme: str = "http",
     timeout: float = DEFAULT_TIMEOUT,
     adb_serials: Optional[Sequence[str]] = None,
-    probe: Callable[..., AppiumProbe] = probe_appium,
+    probe: Optional[Callable[..., AppiumProbe]] = None,
 ) -> List[DeviceReport]:
     """Probe every Appium server in *rack* and collect per-device problems."""
 
+    probe_fn = probe or probe_appium
     reports: List[DeviceReport] = []
     for spec in rack.devices:
-        result = probe(host, spec.appium_port, scheme=scheme, timeout=timeout)
+        result = probe_fn(
+            host, spec.appium_port, scheme=scheme, timeout=timeout
+        )
         reports.append(
             DeviceReport(
                 slot=slot_name(spec),

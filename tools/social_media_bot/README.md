@@ -44,7 +44,9 @@ tools/social_media_bot/
 ├── diagnose.py                 # cek manifest -> adb -> Appium per port
 ├── dump_ui.py                  # dump page source Appium (cari locator UI)
 ├── start-appium.bat            # Windows: satu window Appium per port
+├── start-appium.sh             # macOS/Linux: Appium per port (background + log)
 ├── start-dashboard.bat         # Windows: jalankan dashboard (pakai .venv)
+├── start-dashboard.sh          # macOS/Linux: jalankan dashboard (pakai .venv)
 ├── run_rack.py                 # CLI: connect 1 rak dari manifest JSON
 ├── RACK_SETUP.md               # panduan fisik → ADB → Appium → dashboard
 ├── RUNBOOK.md                  # urutan singkat menjalankan farm harian
@@ -77,6 +79,17 @@ stdlib. Khusus Windows:
   tidak error di code page lama;
 - manifest JSON boleh disimpan sebagai **UTF-8 with BOM** (default Notepad);
 - import bulk `.txt`/`.csv` juga otomatis membuang BOM dari baris pertama.
+
+Khusus macOS/Linux:
+
+- file `.bat` **tidak bisa** dijalankan (itu batch script Windows); padanannya
+  `start-appium.sh` (Appium per port) dan `start-dashboard.sh` (dashboard).
+  Tanpa helper: `appium -p 4723` dan `python dashboard.py ...`;
+- pemanggilan script di direktori aktif memakai `./`, bukan `.\`; di `zsh`/`bash`
+  backslash adalah escape sehingga `.\start-appium.sh` menjadi
+  `command not found: .start-appium.sh`;
+- jika `.sh` hasil clone belum executable, jalankan sekali
+  `chmod +x start-appium.sh`.
 
 ## Instalasi
 
@@ -136,6 +149,20 @@ Di Windows, buka terminal baru untuk setiap port, atau pakai helper (satu window
 start-appium.bat                          :: 4723 4724 4725
 start-appium.bat 4723 4724 4725 4726      :: daftar port sendiri
 ```
+
+Di macOS/Linux file `.bat` tidak bisa dijalankan (itu batch script Windows);
+pakai `start-appium.sh` yang menjalankan tiap server di background, menulis
+`appium-<port>.log`, lalu menunggu `/status` sampai siap:
+
+```bash
+./start-appium.sh                         # 4723 4724 4725
+./start-appium.sh 4723                    # satu port saja
+./start-appium.sh --host 0.0.0.0 4723     # bisa diakses dari PC lain (LAN)
+kill "$(cat appium-4723.pid)"             # stop satu server
+```
+
+Tanpa helper, cukup `appium -p 4723` per terminal — perintahnya sama di semua
+platform.
 
 Alternatif PowerShell (background jobs):
 
@@ -310,13 +337,13 @@ Registry `platforms/` menyatukan 5 jaringan dengan capability matrix. Aksi yang
 tidak didukung tidak muncul sebagai pilihan di dashboard dan ditolak server
 (HTTP 400).
 
-| Platform | Key | Package | Follow | Post teks | Comment | Like / Save / Reply | Report |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Facebook | `facebook` | `com.facebook.katana` | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Instagram | `instagram` | `com.instagram.android` | ✅ | ❌ butuh media | ✅ | ✅ | ❌ |
-| Threads | `threads` | `com.instagram.barcelona` | ✅ | ✅ maks 500 char | ✅ | ✅ | ❌ |
-| X | `x` | `com.twitter.android` | ✅ | ✅ maks 280 char | ✅ (reply) | ✅ | ❌ |
-| TikTok | `tiktok` | `com.zhiliaoapp.musically` | ✅ | ❌ butuh video | ✅ | ✅ | ❌ |
+| Platform | Key | Package | Follow | Post teks | Comment | Like / Save | Report | Switch akun |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Facebook | `facebook` | `com.facebook.katana` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Instagram | `instagram` | `com.instagram.android` | ✅ | ❌ butuh media | ✅ | ✅ | ❌ | ❌ |
+| Threads | `threads` | `com.instagram.barcelona` | ✅ | ✅ maks 500 char | ✅ | ✅ | ❌ | ❌ |
+| X | `x` | `com.twitter.android` | ✅ | ✅ maks 280 char | ✅ | ✅ | ❌ | ❌ |
+| TikTok | `tiktok` | `com.zhiliaoapp.musically` | ✅ | ❌ butuh video | ✅ | ✅ | ❌ | ❌ |
 
 Catatan:
 
@@ -328,11 +355,26 @@ Catatan:
   `package` pada `platforms/tiktok.py` bila perlu.
 - Semua adapter memakai jeda acak **3–7 detik** antar langkah dan mengembalikan
   model yang sama (`FollowResult`, `PostResult`, `CommentResult`,
-  `EngagementResult`).
-- Locator **like/save/reply** bersifat generik (Like/Suka, Save/Simpan,
-  Reply/Balas). Verifikasi ulang di device dan versi aplikasi produksi sebelum
-  dipakai massal. **Report** punya flow khusus Facebook (lihat bagian
-  **Report postingan Facebook**); platform lain menolak aksi `report`.
+  `EngagementResult`, `SwitchResult`).
+- **Switch akun** hanya untuk Facebook: bot membuka menu (hamburger) atau
+  avatar profil bila layout tidak menampilkan hamburger, menekan chevron di
+  samping nama profil, memilih **Akun lainnya**, lalu memilih profil yang
+  diminta (atau profil berikutnya dengan nilai `next`). Lihat
+  **Switch akun Facebook**.
+- Locator **like/save** bersifat generik (Like/Suka, Save/Simpan).
+  Verifikasi ulang di device dan versi aplikasi produksi sebelum dipakai
+  massal. Aksi **reply** sudah dilebur ke **comment** (lihat bagian
+  **Reply ke postingan Facebook**). **Report** punya flow khusus Facebook
+  (lihat bagian **Report postingan Facebook**); platform lain menolak aksi
+  `report`.
+- **Facebook Reels** (dan video player) tidak memakai tombol berlabel teks:
+  like adalah ikon dengan `content-desc` panjang, mis.
+  `"Tombol suka. Ketuk dua kali dan tahan untuk bereaksi."`, dan setelah
+  ditekan berubah jadi `"Tombol Suka, ditekan. …"`. Adapter Facebook karena itu
+  mencocokkan `content-desc` (bukan teks) dan **memeriksa status sudah-liked
+  lebih dulu**: label kedua state sama-sama mengandung "suka", jadi klik ulang
+  akan membatalkan like. Untuk video, aksi `save`/`comment` masih memakai
+  locator teks dan belum diuji — laporkan bila gagal.
 
 Pemakaian langsung:
 
@@ -569,6 +611,26 @@ print(result.status)        # commented
 print(result.button_text)   # Send / Kirim / IME_SEND / ENTER
 ```
 
+Pilihan alasan disamakan dengan layar **“Mengapa Anda melaporkan video ini?”**
+di aplikasi (Reel):
+
+| Nilai `reason` | Label di aplikasi |
+| --- | --- |
+| `under_18` | Masalah yang melibatkan seseorang berusia di bawah 18 tahun |
+| `harassment` | Perundungan (bullying), pelecehan, atau kekerasan |
+| `self_harm` | Bunuh diri atau melukai diri sendiri |
+| `violence` | Konten kekerasan, kebencian, atau mengganggu |
+| `illegal_goods` | Menjual atau mempromosikan barang terlarang |
+| `nudity` | Konten dewasa |
+| `false_information` | Penipuan, penggelapan, atau informasi palsu |
+| `intellectual_property` | Kekayaan intelektual |
+| `i_dont_like` | Saya tidak ingin melihat ini (default) |
+
+Untuk Reel, entry **“Cari dukungan atau laporkan reel”** berada di bawah
+daftar menu; bot scroll menu otomatis sebelum menekannya. Konfirmasi Reel
+**“Terima kasih sudah memberi tahu kami”** dikenali, lalu bot menutup dengan
+tombol **Selesai**.
+
 Untuk satu rak:
 
 ```python
@@ -614,65 +676,32 @@ Nilai balik `CommentResult` berisi `target_url`, `comment_text`, `status`
 di `_comment_button_locators()`, `_comment_editor_locators()`, dan
 `_send_button_locators()` pada `facebook.py`.
 
-### Reply ke postingan Facebook (foto, video, grup)
+### Reply ke postingan Facebook (dihapus, = komentar)
 
-`reply_to_post(driver, target_url, reply_text)` memakai alur komentar yang sama
-tetapi mengembalikan `EngagementResult` dengan status **`replied`** — dipakai
-oleh aksi **Reply to post** di dashboard. Di Facebook, reply ke sebuah
-postingan memang berupa komentar.
+Aksi **Reply to post** sudah **dihapus** dari dashboard dan API karena tidak ada
+bedanya dengan **Comment on post**: balasan ke sebuah postingan Facebook adalah
+komentar biasa. Keduanya membuka URL yang sama, menekan tombol/placeholder
+komentar, mengetik, lalu mengirim — tidak ada mode "balas komentar tertentu".
 
-URL yang didukung sama seperti komentar:
-
-- postingan biasa: `/permalink.php?story_fbid=...&id=...`, `/groups/<id>/posts/<id>/`;
-- foto: `/photo/?fbid=...&set=a....` (termasuk **foto grup** `set=gm...&idorvanity=...`);
-- video: `/<page>/videos/<slug>/<id>/`;
-- reel: `/reel/<id>/`;
-- deep link `fb://...`.
-
-Alur akan mencoba editor (`EditText` bawaan maupun subclass
-AppCompat/custom), tombol **Comment/Komentari**, placeholder
-**“Write a comment”/“Tulis komentar”**, lalu sebagai upaya terakhir men-tap bar
-komentar di bagian bawah layar (dipakai video fullscreen/Reels yang komposernya
-tidak terekspos sebagai tombol). Setelah editor terbuka, teks dikirim lewat
-tombol **Send/Kirim** (termasuk ikon paper-plane yang punya label tersebut),
-lalu **Enter**, lalu IME “send”. Setelah setiap percobaan bot memeriksa apakah
-teks sudah hilang dari editor; kalau masih ada, ia tidak menganggap sukses dan
-melempar error berisi UI dump.
-
-Contoh:
+Untuk kode lama, `reply_to_post()` masih tersedia sebagai **alias deprecated**
+yang memanggil `comment_on_post()` lalu membungkus hasilnya menjadi
+`EngagementResult` dengan status `replied`:
 
 ```python
-from social_media_bot import reply_to_post
+from social_media_bot import reply_to_post  # deprecated
 
-result = reply_to_post(
-    driver,
-    "https://www.facebook.com/photo/?fbid=10246249615517261&set=a.1480537136354",
-    "Nice photo!",
-)
-print(result.status)  # replied
+result = reply_to_post(driver, "https://www.facebook.com/photo/?fbid=123", "Nice photo!")
+print(result.status)  # replied  (sebenarnya sebuah komentar)
 ```
 
-Catatan:
-
-- Postingan di grup tertutup, postingan yang komentarnya dimatikan, atau akun
-  yang tidak punya izin komentar tetap akan gagal dengan pesan error yang jelas.
-- Jika tombol/placeholder komentar berbeda di versi Facebook tertentu, sesuaikan
-  `_comment_button_locators()` / `_comment_prompt_locators()` pada `facebook.py`.
-- Saat reply gagal, pesan error menyertakan label yang terlihat dan path
-  **UI dump** (XML + screenshot); kirim file XML itu untuk analisis locator.
-  Lokasi default: `<tempdir>/gads-social-media-bot/facebook-reply-*.xml` dan
-  `.png` (Windows biasanya `%TEMP%\gads-social-media-bot`). Set
-  `GADS_UI_DUMP_DIR` sebelum menjalankan dashboard untuk memakai folder lain,
-  mis. `set GADS_UI_DUMP_DIR=C:\gads-dumps` (CMD) atau
-  `$env:GADS_UI_DUMP_DIR="C:\gads-dumps"` (PowerShell). Path lengkap muncul di
-  pesan error panel **Jobs**/Activity; job dengan semua device gagal sekarang
-  berstatus `failed` agar detailnya terlihat.
-- Locator komentar dan reply dipakai bersama, jadi perbaikan satu jenis
-  postingan ikut membantu yang lain.
+Gunakan `comment_on_post()` (aksi **Comment on post**) untuk semua kebutuhan
+komentar/balasan; dokumentasi URL, locator, dan UI dump-nya ada di bagian
+**Komentari postingan Facebook** di atas. Di dashboard, batas harian dan
+analytics **reply** juga dihapus — pemakaiannya masuk ke `comment`.
 
 ## Report postingan Facebook
 
-`report_post(driver, target_url, reason="spam")` membuka postingan di app
+`report_post(driver, target_url, reason="i_dont_like")` membuka postingan di app
 Facebook, menekan menu **“…”** → **Report post** / **Laporkan postingan**,
 memilih alasan, lalu menekan tombol konfirmasi sampai Facebook menampilkan
 layar **“Thanks for reporting”** / **“Terima kasih telah melaporkan”**. Jeda
@@ -684,7 +713,7 @@ from social_media_bot import report_post
 result = report_post(
     driver,
     "https://www.facebook.com/example/posts/1234567890",
-    reason="spam",
+    reason="i_dont_like",
 )
 print(result.status)      # reported / already_reported
 print(result.done)        # True
@@ -740,6 +769,116 @@ Peringatan:
   `_report_reason_locators()`, `_report_progress_locators()`, dan
   `_report_confirmation_locators()` pada `facebook.py`.
 
+## Aktivitas manusia (anti-bot)
+
+Tombol cepat **Aktivitas manusia** + pilihan **Durasi** (panel **Run action**,
+grup "Aksi cepat") menjalankan sesi browsing acak pada HP terpilih, lalu
+berhenti — HP dibiarkan diam di layar terakhir. Durasi yang tersedia
+**5 / 10 / 15 / 30 / 60 menit** (default 5 menit) dan pilihan terakhir diingat
+di browser. Cocok untuk menjaga akun terlihat aktif tanpa melakukan action apa
+pun.
+
+Yang dilakukan bot (tanpa klik/tap acak, supaya tidak ada like/follow tak
+sengaja):
+
+| Langkah | Bobot | Detail |
+| --- | --- | --- |
+| Scroll feed ke atas | 60% | jarak 24–38% tinggi layar, durasi 220–700 ms, x di tengah |
+| Tonton sebentar | 22% | diam 6–18 detik di konten |
+| Scroll balik | 8% | kembali ke atas |
+| Back | 10% | tekan Android Back; dilewati saat sudah di Beranda (agar app tidak tertutup), dan app dibuka lagi kalau Back menutupnya |
+
+Jeda kecil (1,5–6,5 detik) disisipkan setelah scroll supaya terlihat seperti
+membaca. Semua durasi acak, dan seluruh sesi dibatasi `minutes` (default 5,
+maksimal 60).
+
+Lewat dashboard: pilih target di **Target** dan durasi di select **Durasi**
+(5/10/15/30/60 menit, diingat di browser), lalu klik tombol **Aktivitas
+manusia**. Lewat API:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/human \
+  -H 'Content-Type: application/json' \
+  -d '{"target":"all","minutes":5}'
+```
+
+Hasil job menyertakan statistik, mis.
+`Aktivitas manusia 5 menit: 1 ok, 0 failed · 41 scroll, 9 tonton, 4 back`.
+Job `human` bisa dibatalkan dari tombol **Cancel** (dicek di tengah jeda,
+jadi berhenti dalam < 1 detik) dan tidak memakai daily limit.
+
+Dari kode:
+
+```python
+from human_activity import human_browse
+
+human_browse(driver, seconds=300, package="com.facebook.katana")
+```
+
+## Switch akun Facebook
+
+Satu HP sering sudah login beberapa profil Facebook. Aksi `switch` memindahkan
+app ke profil lain tanpa logout, mengikuti jalur yang sama dengan operator:
+
+1. buka Facebook (home/feed);
+2. tekan ikon **hamburger** di kiri atas — bila layout akun tersebut
+   menampilkan avatar profil, bot menekan avatar itu dulu;
+3. tekan **chevron** di samping nama profil (`Buka pengalih profil`);
+4. pilih **Akun lainnya**;
+5. pilih profil tujuan, atau profil **berikutnya** dengan nilai `next` (lihat
+   catatan rotasi di bawah).
+
+```python
+from social_media_bot import switch_account
+
+# profil berikutnya setelah profil yang aktif
+switch_account(driver, "next")
+
+# profil tertentu (case-insensitive; exact dulu, lalu substring)
+result = switch_account(driver, "Bernard Algozhali")
+print(result.status, result.from_account, "->", result.to_account)
+# switched Jerry Atma -> Bernard Algozhali
+```
+
+Hasil `SwitchResult`:
+
+| Status | Arti |
+| --- | --- |
+| `switched` | Profil berpindah; `from_account` → `to_account` |
+| `already_active` | Profil yang diminta memang sedang aktif (tidak ada tap) |
+
+Dari dashboard: **Run action → platform Facebook → Switch account → Akun**
+(isi `next` atau nama profil), lalu pilih target device. Lewat API:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/action \
+  -H 'Content-Type: application/json' \
+  -d '{"platform":"facebook","action":"switch","target":"all","params":{"account":"next"}}'
+```
+
+Catatan:
+
+- **Arti `next` (rotasi)**: Facebook menyusun daftar "Akun lainnya" sebagai
+  *[profil aktif, lalu profil lain menurut pemakaian terakhir]*, sehingga baris
+  tepat di bawah profil aktif adalah akun yang baru saja dipakai — memilihnya
+  membuat rotasi bolak-balik antara dua akun. Karena itu bot memilih **baris
+  terakhir** (akun yang paling lama tidak dipakai), sehingga `next` berputar
+  melalui **semua** profil yang login sebelum kembali ke awal. Kalau profil
+  aktif ternyata tidak di baris pertama (urutan statis), bot memakai baris
+  tepat setelahnya.
+- **Layar reel/video fullscreen** tidak punya hamburger maupun avatar. Bot
+  menekan **Back sekali** untuk kembali ke feed; bila app sampai tertutup, bot
+  membukanya lagi lewat `activate_app` (tanpa deep link dingin, karena itu bisa
+  membuka pemilih akun logged-out).
+- Semua profil harus **sudah login** di HP itu; bot tidak mengetik
+  email/password. Baris **Login ke akun lain** sengaja dilewati.
+- Konfirmasi memakai splash `Login sebagai <Nama>...`; bila nama yang muncul
+  berbeda dari yang diminta, aksi gagal (bukan dilaporkan sukses).
+- Daftar akun dibaca dari page source, jadi urutan baris dan koordinat tap
+  tetap akurat; label baris boleh berakhiran `, 3 notifikasi` (dibuang).
+- `switch` tidak memakai daily limit, dan tidak tersedia di mode **bulk**
+  (satu switch per HP, bukan per item).
+
 ## Recovery HP yang drop
 
 ```python
@@ -776,6 +915,18 @@ python dashboard.py
 Atau langsung `start-dashboard.bat` — script memilih `.venv\Scripts\python.exe`
 bila ada, memberi catatan bila `rack-01.json` belum ada (dashboard masuk mode
 setup), dan meneruskan argumen tambahan (mis. `start-dashboard.bat --workers 4`).
+
+Di macOS/Linux padanannya `start-dashboard.sh` (perilaku sama, `.bat` tidak bisa
+dijalankan di sana):
+
+```bash
+./start-dashboard.sh                          # 127.0.0.1:8080
+./start-dashboard.sh --workers 4
+./start-dashboard.sh --host 0.0.0.0 --port 8080   # wajib GADS_DASHBOARD_TOKEN
+```
+
+Tanpa helper cukup `python dashboard.py` dengan venv aktif. Ctrl+C menghentikan
+server.
 
 Jika ingin memakai nama manifest lain:
 
@@ -865,18 +1016,41 @@ Fitur:
   ini di-ignore Git dan juga menyimpan daily limit/analytics serta status mute
   suara per device;
 - **Run action**: pilih **platform** (Facebook, Instagram, Threads, X,
-  TikTok); aksi follow/post/comment/**like/save/reply/report** muncul sesuai
-  capability platform, target semua device atau satu device;
+  TikTok); aksi follow/post/comment/**like/save/report/switch** muncul
+  sesuai capability platform, target semua device atau satu device (switch
+  akun memakai field **Akun**, hanya di mode single);
 - **Campaign**: kirim satu teks post ke beberapa platform sekaligus dengan jeda
   antar platform, target device, dan jadwal opsional;
-- **Automation**: batas harian per device (follow/post/comment/like/save/reply/report),
+- **Automation**: batas harian per device (follow/post/comment/like/save/report),
   tombol **Reset limit** untuk mengosongkan pemakaian hari ini (batas yang
   dikonfigurasi & analytics tidak ikut hilang), health check Appium, analytics
   hari ini, dan browser notification;
 - **Bulk campaign**: mode Single/Bulk, tempel/import daftar target
   (`.txt`/`.csv`), jeda antar item, retry otomatis, progress bar, cancel, dan
   retry item gagal;
+- **Aktivitas manusia (anti-bot)**: tombol cepat **Aktivitas manusia** +
+  select **Durasi** di grup "Aksi cepat" menjalankan sesi browsing acak —
+  scroll, tonton sebentar, scroll balik, sesekali Back — selama durasi yang
+  dipilih (**5/10/15/30/60 menit**, default 5) untuk HP target, lalu **diam**.
+  Job bisa dibatalkan dari tombol **Cancel**; lihat bagian **Aktivitas
+  manusia**;
+- **Kembali ke Beranda setelah action**: setiap job action
+  (follow/post/comment/like/save/report/switch) — termasuk tiap item bulk dan
+  tiap langkah campaign, baik sukses maupun gagal — mengembalikan HP ke home
+  feed platform, jadi HP tidak tertinggal di postingan, kotak komentar, profil,
+  atau pemilih akun. Facebook memakai deep link `fb://feed`/`fb://home`
+  (terverifikasi); Instagram/Threads/X/TikTok memakai home link platform lalu
+  fallback `activate_app`. Bisa dipanggil manual dari kode:
+  `platforms["facebook"].go_home(driver)`;
 - daftar job terbaru beserta status dan pesan hasil;
+- **toast error per job**: setiap job yang gagal (status `failed`, atau selesai
+  dengan item/device gagal) langsung memunculkan kartu toast di kanan bawah
+  berisi judul `job · platform · action · target` dan pesan errornya, mis.
+  `Facebook like: 0 ok, 1 failed · RR8M30E2WXA: Like button not found`. Beberapa
+  job yang gagal berdekatan tampil bertumpuk (maksimal 4 kartu), tiap kartu
+  punya tombol **×**, hilang sendiri setelah 30 detik, dan bisa diklik untuk
+  scroll ke job tersebut di daftar. Job yang sudah ada saat halaman dibuka tidak
+  di-toast ulang (riwayat), hanya kegagalan baru;
 - **Activity** log real-time (polling 2 detik, pause/clear);
 - banner offline otomatis bila server tidak terjangkau.
 
@@ -1052,14 +1226,15 @@ API yang dipakai UI:
 | `POST` | `/api/apps/close` | `{"target": "all"\|"<udid>", "platforms": ["facebook", ...]}` — tutup aplikasi platform (job) |
 | `POST` | `/api/connect` | Body `{}` atau `{"udids": [...]}`; antrekan connect |
 | `POST` | `/api/disconnect` | Antrekan disconnect all |
-| `POST` | `/api/action` | `{"platform": "...", "action": "follow\|post\|comment\|like\|save\|reply\|report", "target": "all\|<udid>", "params": {...}, "schedule_at": "ISO-8601 optional"}` |
+| `POST` | `/api/action` | `{"platform": "...", "action": "follow\|post\|comment\|like\|save\|report\|switch", "target": "all\|<udid>", "params": {...}, "schedule_at": "ISO-8601 optional"}` |
 | `POST` | `/api/bulk` | `{"platform": ..., "action": ..., "target": ..., "items": ["..."], "interval": 0, "retries": 0, "schedule_at": "optional"}` |
 | `POST` | `/api/campaign` | `{"text": "...", "platforms": ["facebook", "x"], "target": "all", "interval": 5, "schedule_at": "optional"}` |
+| `POST` | `/api/human` | `{"target": "all\|<udid>", "minutes": 5, "schedule_at": "optional"}` — sesi aktivitas manusia (scroll/tonton/back) lalu diam; `minutes` 0–60 |
 | `POST` | `/api/health` | Health check Appium untuk device ter-connect |
 | `GET` | `/api/automation` | Limits, usage, dan analytics hari ini |
 | `POST` | `/api/automation` | Body `{"limits": {"follow": 30, ...}}` |
 | `POST` | `/api/automation/reset` | `{"device": "all"\|"<udid>"}` — reset pemakaian limit hari ini (batas & analytics tetap) |
-| `POST` | `/api/jobs/<id>/cancel` | Batalkan bulk/campaign/scheduled job |
+| `POST` | `/api/jobs/<id>/cancel` | Batalkan bulk/campaign/human/scheduled job |
 | `POST` | `/api/jobs/<id>/retry` | Ulangi job gagal / item bulk yang gagal total |
 
 Contoh body `POST /api/config`:
@@ -1144,13 +1319,13 @@ File utama: `dashboard.py` (state/job queue/HTTP API/CLI) dan `dashboard_ui/`
 | `default_platforms()`, `platform_catalog()` | Registry 5 adapter platform + capability matrix untuk dashboard/API. |
 | `platforms["instagram"].follow_user(driver, username, *, delay_range=(3, 7), timeout=20)` | Flow Instagram: buka app, cari akun, buka profil, tekan Follow. |
 | `platforms["threads"].create_post(driver, text, ...)` | Flow Threads: composer, ketik teks, tekan Post. |
-| `platforms["x"].comment_on_post(driver, url, text, ...)` | Buka URL status X, buka reply, ketik, kirim. |
+| `platforms["x"].comment_on_post(driver, url, text, ...)` | Buka URL status X, buka kotak balasan, ketik, kirim. |
 | `platforms["tiktok"].follow_user(...)` / `.comment_on_post(...)` | Follow & komentar TikTok (posting video belum didukung). |
 | `follow_user(driver, username, *, delay_range=(3, 7), timeout=20, package=...)` | Flow Facebook: buka app, cari username, buka profil, tekan Follow; jeda acak 3–7 detik antar langkah. Mengembalikan `FollowResult`. |
 | `create_post(driver, post_text, *, delay_range=(3, 7), timeout=20, package=...)` | Flow Facebook: buka app, tap composer "What's on your mind", ketik `post_text`, tekan Post; jeda acak 3–7 detik. Mengembalikan `PostResult`. |
 | `comment_on_post(driver, target_url, comment_text, *, delay_range=(3, 7), timeout=20, package=...)` | Buka URL/deep link postingan di app Facebook, buka kotak komentar, ketik dan kirim komentar; jeda acak 3–7 detik. Mengembalikan `CommentResult`. |
-| `reply_to_post(driver, target_url, reply_text, *, delay_range=(3, 7), timeout=20, package=...)` | Flow Facebook untuk membalas postingan/foto/video/grup: buka URL, buka komentar/placeholder, ketik dan kirim; mengembalikan `EngagementResult` status `replied`. |
-| `report_post(driver, target_url, reason="spam", *, delay_range=(3, 7), timeout=20, package=...)` | Buka postingan Facebook, menu "Report post", pilih alasan, submit sampai konfirmasi; mengembalikan `EngagementResult` (`reported`/`already_reported`). |
+| `reply_to_post(driver, target_url, reply_text, ...)` | **Deprecated** — alias `comment_on_post` (mengembalikan `EngagementResult` status `replied`). Tidak lagi tersedia sebagai aksi dashboard/API. |
+| `report_post(driver, target_url, reason="i_dont_like", *, delay_range=(3, 7), timeout=20, package=...)` | Buka postingan Facebook, menu "Report post", pilih alasan, submit sampai konfirmasi; mengembalikan `EngagementResult` (`reported`/`already_reported`). |
 | `reconnect_device(udid, *, attempts=3, delay=2.0)` | Menutup driver lama dan membuat session baru dengan retry. |
 | `disconnect_device(udid, *, ignore_missing=False)` | Menutup satu session. |
 | `disconnect_all()` | Menutup semua session; kegagalan satu HP hanya di-log. Mengembalikan jumlah session yang ditutup. Idempotent. |
@@ -1244,7 +1419,7 @@ python3 dashboard.py --manifest rack-01.json \
 ```
 
 Nilai ini diteruskan sebagai `delay_range` ke setiap aksi (follow/post/comment/
-like/save/reply/report), baik job tunggal, bulk, maupun campaign. Bisa juga diatur dari
+like/save/report/switch), baik job tunggal, bulk, maupun campaign. Bisa juga diatur dari
 kode: `SocialMediaBot(action_delay_range=(1.0, 2.5))`.
 
 > Jeda 3–7 detik itu **disengaja untuk anti-ban**. Menurunkannya menaikkan
@@ -1398,7 +1573,7 @@ di layar teks), alur
 `comment_on_post` (deep link, kotak komentar tersembunyi, label Indonesia,
 fallback IME/Enter, URL gagal dibuka, foreground gagal, validasi, delay acak),
 registry & capability 5 platform (Instagram, Threads, X, TikTok), flow
-follow/post/comment/like/save/reply/report lintas platform, penolakan post media-only,
+follow/post/comment/like/save/report lintas platform, penolakan post media-only,
 dashboard (job connect/disconnect/close apps/action, bulk campaign follow/comment +
 progress, retry item gagal, cancel, platform dispatch, **scheduler persisten,
 campaign lintas platform, daily limit, **reset pemakaian limit harian**,
@@ -1407,7 +1582,13 @@ API, static assets, validasi request, log capture, live stream MJPEG, snapshot
 PNG, share capture per device, interactive input tap/swipe/text/key dengan
 scaling koordinat, **mute/unmute suara via adb dan fallback keycode Appium +
 persistensi state**, auto-stop stream), encoding console Windows, pembuatan
-manifest dari output adb, serta round-trip capability lewat
+manifest dari output adb, **switch akun Facebook** (parsing daftar akun, pilih
+`next`/nama, status `already_active`, validasi API & form dashboard), **kembali
+ke Beranda setelah action** (deep link Facebook, fallback `activate_app`, per
+item bulk), **aktivitas manusia** (scroll/tonton/back tanpa tap acak, batas
+durasi, cancel, statistik job, tombol cepat dashboard),
+**UI dashboard di headless Chrome** (tema, tab, console V3, toast error per
+job, dan field switch akun), serta round-trip capability lewat
 `UiAutomator2Options` asli bila `Appium-Python-Client` terpasang.
 
 ## Troubleshooting Windows

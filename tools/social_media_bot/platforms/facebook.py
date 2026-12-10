@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, List
 
 try:
-    from .base import PlatformAdapter, PlatformInfo
+    from .base import (
+        Locator,
+        PlatformAdapter,
+        PlatformInfo,
+        description_all_locators,
+        description_contains_locators,
+        text_locators,
+    )
 except ImportError:  # pragma: no cover - direct module execution
-    from base import PlatformAdapter, PlatformInfo  # type: ignore[no-redef]
+    from base import (  # type: ignore[no-redef]
+        Locator,
+        PlatformAdapter,
+        PlatformInfo,
+        description_all_locators,
+        description_contains_locators,
+        text_locators,
+    )
 
 try:
     from .. import facebook as facebook_actions
@@ -15,6 +29,16 @@ except ImportError:  # pragma: no cover - direct module execution
     import facebook as facebook_actions  # type: ignore[no-redef]
 
 __all__ = ["FacebookPlatform"]
+
+#: Fragments of the Reels action-rail like button content-desc. The button is
+#: icon-only, so the label is the whole sentence, e.g. Indonesian
+#: "Tombol suka. Ketuk dua kali dan tahan untuk bereaksi." (observed on
+#: com.facebook.katana in the ImmersiveActivity reel player).
+LIKE_ICON_HINTS = ("Tombol suka", "Like button")
+
+#: Fragments that only appear once the like is already active:
+#: "Tombol Suka, ditekan. Ketuk dua kali dan tahan untuk mengubah reaksi."
+LIKED_ICON_HINTS = (("ditekan", "suka"), ("pressed", "like"))
 
 
 class FacebookPlatform(PlatformAdapter):
@@ -28,11 +52,20 @@ class FacebookPlatform(PlatformAdapter):
             "comment": ("url", "text"),
             "like": ("url",),
             "save": ("url",),
-            "reply": ("url", "text"),
             "report": ("url", "reason"),
+            "switch": ("account",),
         },
-        notes="Teks post dan report postingan didukung.",
+        notes=(
+            "Teks post dan report postingan didukung. "
+            "Switch akun memakai menu profil Facebook di HP."
+        ),
+        #: Root screens: pressing Back from here closes the app (or shows the
+        #: logged-out profile picker), so the human-activity flow scrolls.
+        main_activities=("FbMainTabActivity", "LoginActivity"),
     )
+
+    #: Facebook home feed; verified with the Android app.
+    home_links = ("fb://feed", "fb://home")
 
     def follow_user(self, driver: Any, username: str, **kwargs: Any) -> Any:
         return facebook_actions.follow_user(driver, username, **kwargs)
@@ -54,3 +87,31 @@ class FacebookPlatform(PlatformAdapter):
         self, driver: Any, url: str, reason: str = "spam", **kwargs: Any
     ) -> Any:
         return facebook_actions.report_post(driver, url, reason, **kwargs)
+
+    def switch_account(
+        self, driver: Any, account: str = "next", **kwargs: Any
+    ) -> Any:
+        return facebook_actions.switch_account(driver, account, **kwargs)
+
+    def like_locators(self) -> List[Locator]:
+        """Like button on feed posts *and* on the Reels action rail.
+
+        The feed button is labelled "Like"/"Suka" (exact). In the reel player it
+        is an icon whose only label is a sentence, e.g.
+        "Tombol suka. Ketuk dua kali dan tahan untuk bereaksi.".
+        """
+        return [
+            *text_locators("Like", "Suka"),
+            *description_contains_locators(*LIKE_ICON_HINTS),
+        ]
+
+    def liked_locators(self) -> List[Locator]:
+        """Locators for an already-liked post, in both feed and reel form."""
+        return [
+            *text_locators("Unlike", "Batal Suka", "Liked", "Disukai"),
+            *[
+                locator
+                for fragments in LIKED_ICON_HINTS
+                for locator in description_all_locators(*fragments)
+            ],
+        ]

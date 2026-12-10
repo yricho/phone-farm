@@ -8,6 +8,11 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import humanize  # noqa: E402
+
+# Typing must be instant in tests: the delays are exercised separately.
+humanize.set_profile(humanize.TypingProfile((0.0, 0.0), (0.0, 0.0)))
+
 import platforms.base as base  # noqa: E402
 import platforms.facebook as facebook_adapter  # noqa: E402
 from errors import PlatformActionNotSupported  # noqa: E402
@@ -79,6 +84,25 @@ def _match_uiautomator(element, selector):
     return False
 
 
+def _match_xpath_all_descriptions(value, element):
+    """Evaluate Appium's ``//*[contains(translate(...), "a") and ...]`` form.
+
+    Returns ``None`` when *value* is not that shape so the caller can fall back
+    to the loose token matching used by the other XPath locators.
+    """
+    if " and " not in value or "translate(@content-desc" not in value:
+        return None
+    fragments = re.findall(
+        r"contains\(translate\(@content-desc,\s*'[A-Z]+',\s*'[a-z]+'\),"
+        r'\s*"([^"]*)"\)',
+        value,
+    )
+    if not fragments:
+        return None
+    desc = (element.content_desc or "").lower()
+    return all(fragment.lower() in desc for fragment in fragments)
+
+
 class FakeDriver:
     def __init__(self, elements, app_state=4):
         self.elements = list(elements)
@@ -120,6 +144,9 @@ class FakeDriver:
         if by == "id":
             return element.resource_id == value
         if by == "xpath":
+            all_descriptions = _match_xpath_all_descriptions(value, element)
+            if all_descriptions is not None:
+                return all_descriptions
             tokens = [
                 first or second
                 for first, second in re.findall(
@@ -179,6 +206,51 @@ def build_comment_elements(comment_text="Comment", send_text="Post"):
     }
 
 
+class GoHomeTests(unittest.TestCase):
+    """The dashboard sends every action's phone back to the home feed."""
+
+    def test_facebook_go_home_uses_the_feed_deep_link(self):
+        from types import SimpleNamespace
+
+        calls = []
+        driver = SimpleNamespace(
+            execute_script=lambda script, args=None: calls.append((script, args)),
+            query_app_state=lambda package: 4,
+        )
+
+        self.assertTrue(facebook_adapter.FacebookPlatform().go_home(driver))
+        self.assertEqual(calls[0][0], "mobile: deepLink")
+        self.assertEqual(calls[0][1]["url"], "fb://feed")
+        self.assertEqual(calls[0][1]["package"], "com.facebook.katana")
+
+    def test_go_home_falls_back_to_activate_app(self):
+        from types import SimpleNamespace
+
+        class NoLinks(base.PlatformAdapter):
+            info = base.PlatformInfo("nolinks", "NoLinks", "com.example.app", {})
+
+        activated = []
+        driver = SimpleNamespace(activate_app=activated.append)
+
+        self.assertTrue(NoLinks().go_home(driver))
+        self.assertEqual(activated, ["com.example.app"])
+
+    def test_go_home_never_raises(self):
+        from types import SimpleNamespace
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("appium is gone")
+
+        driver = SimpleNamespace(execute_script=boom, activate_app=boom)
+
+        self.assertFalse(facebook_adapter.FacebookPlatform().go_home(driver))
+
+    def test_every_platform_declares_a_home_link(self):
+        for key, adapter in default_platforms().items():
+            with self.subTest(platform=key):
+                self.assertTrue(adapter.home_links)
+
+
 class PlatformRegistryTests(unittest.TestCase):
     def test_registry_contains_five_networks_with_expected_packages(self):
         adapters = default_platforms()
@@ -211,7 +283,8 @@ class PlatformRegistryTests(unittest.TestCase):
             self.assertTrue(adapter.supports("comment"))
             self.assertTrue(adapter.supports("like"))
             self.assertTrue(adapter.supports("save"))
-            self.assertTrue(adapter.supports("reply"))
+            # "reply" bukan aksi terpisah lagi: balasan = komentar.
+            self.assertFalse(adapter.supports("reply"))
 
     def test_catalog_exposes_actions_for_the_dashboard(self):
         catalog = {item["key"]: item for item in platform_catalog()}
@@ -219,11 +292,11 @@ class PlatformRegistryTests(unittest.TestCase):
         self.assertEqual(len(catalog), 5)
         self.assertEqual(
             sorted(catalog["instagram"]["actions"]),
-            ["comment", "follow", "like", "reply", "save"],
+            ["comment", "follow", "like", "save"],
         )
         self.assertEqual(
             sorted(catalog["x"]["actions"]),
-            ["comment", "follow", "like", "post", "reply", "save"],
+            ["comment", "follow", "like", "post", "save"],
         )
         self.assertIn("report", catalog["facebook"]["actions"])
         self.assertNotIn("report", catalog["instagram"]["actions"])
@@ -355,6 +428,96 @@ class PlatformFlowTests(unittest.TestCase):
         self.assertEqual(result.status, STATUS_ALREADY_FOLLOWING)
         self.assertFalse(result.followed)
         self.assertIsNone(refs["follow"])
+
+    def test_facebook_like_on_reel_uses_the_icon_content_desc(self):
+        """Reels render like as an icon: no text, only a long content-desc."""
+
+        reel_like = FakeElement(
+            content_desc="Tombol suka. Ketuk dua kali dan tahan untuk bereaksi.",
+            class_name="android.widget.Button",
+        )
+        driver = FakeDriver([reel_like])
+
+        result = facebook_adapter.FacebookPlatform().like_post(
+            driver,
+            "https://www.facebook.com/reel/1891373112222073",
+            delay_range=(0, 0),
+            timeout=0.1,
+        )
+
+        self.assertEqual(result.status, STATUS_LIKED)
+        self.assertEqual(reel_like.clicked, 1)
+
+    def test_facebook_like_on_a_reel_that_is_already_liked(self):
+        pressed = FakeElement(
+            content_desc=(
+                "Tombol Suka, ditekan. Ketuk dua kali dan tahan untuk "
+                "mengubah reaksi."
+            ),
+            class_name="android.widget.Button",
+        )
+        driver = FakeDriver([pressed])
+
+        result = facebook_adapter.FacebookPlatform().like_post(
+            driver,
+            "https://www.facebook.com/reel/1891373112222073",
+            delay_range=(0, 0),
+            timeout=0.1,
+        )
+
+        self.assertEqual(result.status, "already_liked")
+        self.assertEqual(pressed.clicked, 0)
+
+    def test_facebook_like_checks_the_liked_state_before_clicking(self):
+        """A pressed button also matches the like locator.
+
+        ``descriptionContains`` ignores case on the device, so "Tombol Suka,
+        ditekan…" matches the "Tombol suka" hint. The already-liked check has
+        to run first or the flow would remove the like and report success.
+        """
+
+        pressed = FakeElement(
+            content_desc="Tombol Suka, ditekan. Ketuk dua kali.",
+            class_name="android.widget.Button",
+        )
+        feed = FakeElement(text="Suka", content_desc="Suka")
+        driver = FakeDriver([pressed, feed])
+
+        result = facebook_adapter.FacebookPlatform().like_post(
+            driver,
+            "https://www.facebook.com/reel/1891373112222073",
+            delay_range=(0, 0),
+            timeout=0.1,
+        )
+
+        self.assertEqual(result.status, "already_liked")
+        self.assertEqual(pressed.clicked, 0)
+        self.assertEqual(feed.clicked, 0)
+
+    def test_facebook_like_on_a_feed_post_still_uses_the_text_label(self):
+        feed_like = FakeElement(text="Suka", content_desc="Suka")
+        driver = FakeDriver([feed_like])
+
+        result = facebook_adapter.FacebookPlatform().like_post(
+            driver,
+            "https://www.facebook.com/example/posts/1",
+            delay_range=(0, 0),
+            timeout=0.1,
+        )
+
+        self.assertEqual(result.status, STATUS_LIKED)
+        self.assertEqual(feed_like.clicked, 1)
+
+    def test_description_all_locators_requires_every_fragment(self):
+        locators = base.description_all_locators("ditekan", "suka")
+
+        self.assertEqual(len(locators), 1)
+        by, value = locators[0]
+        self.assertEqual(by, base.BY_XPATH)
+        self.assertIn(" and ", value)
+        self.assertIn('"ditekan"', value)
+        self.assertIn('"suka"', value)
+        self.assertIn("translate(@content-desc", value)
 
     def test_instagram_like_and_save(self):
         like = FakeElement(text="Like", content_desc="Like")

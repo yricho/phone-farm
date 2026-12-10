@@ -52,11 +52,13 @@ try:  # Support both package and direct-module execution.
         FacebookAutomationError,
         FollowResult,
         PostResult,
+        SwitchResult,
         comment_on_post,
         create_post,
         follow_user,
         reply_to_post,
         report_post,
+        switch_account,
     )
     from .platforms import (
         FacebookPlatform,
@@ -83,11 +85,13 @@ except ImportError:  # pragma: no cover - depends on how the module is loaded
         FacebookAutomationError,
         FollowResult,
         PostResult,
+        SwitchResult,
         comment_on_post,
         create_post,
         follow_user,
         reply_to_post,
         report_post,
+        switch_account,
     )
     from platforms import (  # type: ignore[no-redef]
         FacebookPlatform,
@@ -138,6 +142,8 @@ __all__ = [
     "platform_catalog",
     "reply_to_post",
     "report_post",
+    "switch_account",
+    "SwitchResult",
 ]
 
 Driver = Any

@@ -34,13 +34,15 @@ class TikTokPlatform(PlatformAdapter):
             "comment": ("url", "text"),
             "like": ("url",),
             "save": ("url",),
-            "reply": ("url", "text"),
         },
         notes=(
             "TikTok hanya mendukung follow & comment; posting butuh video. "
             "Untuk region tertentu package bisa com.ss.android.ugc.trill."
         ),
     )
+
+    #: Best effort: the TikTok app handles its own web home link.
+    home_links = ("https://www.tiktok.com/foryou",)
     comment_max_chars = 150
 
     def search_entry_locators(self) -> List[Locator]:

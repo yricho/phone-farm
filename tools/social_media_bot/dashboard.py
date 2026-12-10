@@ -65,6 +65,8 @@ try:  # Support both package and direct-script execution.
     from .errors import PlatformActionNotSupported
     from .facebook import comment_on_post, create_post, follow_user
     from .generate_rack import parse_adb_devices, run_adb
+    from .human_activity import DEFAULT_SECONDS as HUMAN_ACTIVITY_SECONDS
+    from .human_activity import human_browse
     from .platforms import PlatformAdapter, PlatformInfo, default_platforms
     from .post_generator import MAX_BATCH as MAX_GENERATED_TEXTS
     from .post_generator import PostTextGenerator
@@ -75,6 +77,8 @@ except ImportError:  # pragma: no cover - direct script execution
     from errors import PlatformActionNotSupported
     from facebook import comment_on_post, create_post, follow_user
     from generate_rack import parse_adb_devices, run_adb
+    from human_activity import DEFAULT_SECONDS as HUMAN_ACTIVITY_SECONDS
+    from human_activity import human_browse
     from platforms import PlatformAdapter, PlatformInfo, default_platforms
     from post_generator import MAX_BATCH as MAX_GENERATED_TEXTS
     from post_generator import PostTextGenerator
@@ -114,6 +118,22 @@ def _short_error(message: Optional[str], limit: int = CONNECT_ERROR_LIMIT) -> st
     if len(text) <= limit:
         return text
     return text[: limit - 1].rstrip() + "…"
+
+
+def _switch_active_note(action: str, devices: Dict[str, Any]) -> str:
+    """``" · aktif: <account>"`` for switch jobs, empty for other actions."""
+
+    if action != "switch":
+        return ""
+    names = sorted(
+        {
+            str((entry.get("result") or {}).get("to_account") or "")
+            for entry in devices.values()
+            if entry.get("ok")
+        }
+        - {""}
+    )
+    return f" · aktif: {', '.join(names)}" if names else ""
 
 
 def _job_error_note(error: Any, limit: int = 500) -> str:
@@ -792,9 +812,12 @@ DEFAULT_DAILY_LIMITS = {
     "comment": 30,
     "like": 50,
     "save": 50,
-    "reply": 30,
     "report": 10,
 }
+
+#: Durasi default "Aktivitas manusia" (detik) dan batas amannya.
+HUMAN_ACTIVITY_DEFAULT_MINUTES = HUMAN_ACTIVITY_SECONDS / 60.0
+HUMAN_ACTIVITY_MAX_MINUTES = 60.0
 
 #: Key names exposed by the live screen controls.
 KEYCODES: Dict[str, int] = {
@@ -820,8 +843,8 @@ ACTION_FIELDS: Dict[str, Sequence[str]] = {
     "comment": ("url", "text"),
     "like": ("url",),
     "save": ("url",),
-    "reply": ("url", "text"),
     "report": ("url", "reason"),
+    "switch": ("account",),
 }
 
 #: Dashboard action key -> platform adapter method name.
@@ -831,8 +854,8 @@ ACTION_METHODS: Dict[str, str] = {
     "comment": "comment_on_post",
     "like": "like_post",
     "save": "save_post",
-    "reply": "reply_to_post",
     "report": "report_post",
+    "switch": "switch_account",
 }
 
 
@@ -877,8 +900,13 @@ class _LegacyPlatform(PlatformAdapter):
     ) -> Any:
         return self._call("reply", driver, url=url, text=text)
 
+    def switch_account(
+        self, driver: Any, account: str = "next", **kwargs: Any
+    ) -> Any:
+        return self._call("switch", driver, account=account)
+
     def report_post(
-        self, driver: Any, url: str, reason: str = "spam", **kwargs: Any
+        self, driver: Any, url: str, reason: str = "i_dont_like", **kwargs: Any
     ) -> Any:
         return self._call("report", driver, url=url, reason=reason)
 
@@ -1955,6 +1983,56 @@ class DashboardState:
             payload["text_mode"] = "random"
         return self._submit("action", payload, label, schedule_at=schedule_at)
 
+    def submit_human(
+        self,
+        target: str = "all",
+        minutes: float = HUMAN_ACTIVITY_DEFAULT_MINUTES,
+        *,
+        platform: Optional[str] = None,
+        schedule_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Queue a human-like browsing session (scroll/watch/back) for a while.
+
+        The phone scrolls the feed, watches content briefly and sometimes goes
+        Back, using randomised delays so the account does not look automated.
+        After *minutes* the activity stops and the phone stays idle.
+
+        Args:
+            target: ``"all"`` (every connected device) or one rack UDID.
+            minutes: Session length; default 5 minutes, at most 60.
+            platform: Platform key; defaults to the registry's first platform.
+            schedule_at: Optional epoch/ISO time (dashboard scheduler).
+        """
+
+        platform_key = platform or self._default_platform
+        adapter = self._platforms.get(platform_key)
+        if adapter is None:
+            raise ValueError(f"unknown platform {platform_key!r}")
+        try:
+            length = float(minutes)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("minutes must be a number") from exc
+        if not (0 < length <= HUMAN_ACTIVITY_MAX_MINUTES):
+            raise ValueError(
+                f"minutes must be between 0 and {HUMAN_ACTIVITY_MAX_MINUTES:g}"
+            )
+        if target != "all":
+            known = {spec.udid for spec in self.rack.devices}
+            if target not in known:
+                raise ValueError(f"unknown target device {target!r}")
+
+        target_label = "all devices" if target == "all" else target
+        label = (
+            f"{adapter.label} · Aktivitas manusia {length:g} menit · "
+            f"{target_label}"
+        )
+        payload: Dict[str, Any] = {
+            "platform": platform_key,
+            "target": target,
+            "seconds": length * 60.0,
+        }
+        return self._submit("human", payload, label, schedule_at=schedule_at)
+
     def submit_bulk(
         self,
         action: str,
@@ -2011,7 +2089,7 @@ class DashboardState:
                 item = item.lstrip("\ufeff")
             if not isinstance(item, str) or not item.strip():
                 raise ValueError(f"item #{index} is empty")
-            if action in {"comment", "reply"}:
+            if action == "comment":
                 url, separator, text = item.partition("|")
                 if not separator or not url.strip() or not text.strip():
                     raise ValueError(
@@ -2027,7 +2105,7 @@ class DashboardState:
                 parsed.append(
                     {
                         "url": url.strip(),
-                        "reason": reason.strip() or "spam",
+                        "reason": reason.strip() or "i_dont_like",
                     }
                 )
             elif action in {"like", "save"}:
@@ -2076,8 +2154,10 @@ class DashboardState:
                 job["finished_at"] = time.time()
                 self._persist_state()
                 return True
-            if job["type"] not in {"bulk", "campaign"}:
-                raise ValueError("only bulk or campaign jobs can be cancelled")
+            if job["type"] not in {"bulk", "campaign", "human"}:
+                raise ValueError(
+                    "only bulk, campaign or human-activity jobs can be cancelled"
+                )
             if job["status"] not in {"queued", "running"}:
                 return False
             job["cancel_requested"] = True
@@ -2233,6 +2313,8 @@ class DashboardState:
                 result, message = self._do_disconnect()
             elif job_type == "close_apps":
                 result, message = self._do_close_apps(payload)
+            elif job_type == "human":
+                result, message = self._do_human(job_id, payload)
             elif job_type == "action":
                 result, message = self._do_action(payload)
             elif job_type == "bulk":
@@ -2407,7 +2489,10 @@ class DashboardState:
         def run_item(driver: Any, udid: str) -> Any:
             try:
                 self._consume_limit(platform_key, action, udid)
-                value = handler(driver, **self._action_params(action, item))
+                try:
+                    value = handler(driver, **self._action_params(action, item))
+                finally:
+                    self._return_home(adapter, driver, udid)
             except Exception:
                 self._record_analytics(platform_key, action, udid, False)
                 raise
@@ -2512,6 +2597,12 @@ class DashboardState:
         )
         return {"ok": ok, "failed": failed, "items": results}, message
 
+    def _set_message(self, job_id: str, message: str) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job["message"] = message
+
     def _set_progress(self, job_id: str, progress: Dict[str, Any]) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -2537,12 +2628,12 @@ class DashboardState:
         text = item.get("text", "").replace("\n", " ")
         if len(text) > 40:
             text = text[:40] + "…"
-        if action in {"comment", "reply"}:
+        if action == "comment":
             url = item.get("url", "")
             return f"{url} · {text}" if url else text
         if action == "report":
             url = item.get("url", "")
-            reason = item.get("reason", "spam")
+            reason = item.get("reason", "i_dont_like")
             return f"{url} · {reason}"
         if action in {"like", "save"}:
             return item.get("url", "")
@@ -2641,6 +2732,100 @@ class DashboardState:
             values["delay_range"] = self._action_delay_range
         return values
 
+    def _return_home(
+        self, adapter: PlatformAdapter, driver: Any, udid: str
+    ) -> None:
+        """Leave the phone on the platform home feed after an action.
+
+        Best effort: a failure here never fails the job, because the action
+        itself already finished (and its result/UI dump was captured).
+        """
+
+        go_home = getattr(adapter, "go_home", None)
+        if not callable(go_home):
+            return
+        try:
+            go_home(driver)
+            logging.getLogger(LOGGER_NAME).debug(
+                "Returned %s to the %s home feed", udid, adapter.label
+            )
+        except Exception:
+            logging.getLogger(LOGGER_NAME).debug(
+                "Could not return %s to the home feed", udid, exc_info=True
+            )
+
+    def _do_human(self, job_id: str, payload: Dict[str, Any]) -> Any:
+        """Run a human-like browsing session on the selected device(s)."""
+
+        platform_key = payload.get("platform", self._default_platform)
+        adapter = self._platforms.get(platform_key)
+        package = adapter.info.package if adapter else ""
+        seconds = float(payload.get("seconds", HUMAN_ACTIVITY_SECONDS))
+        target = payload.get("target", "all")
+
+        if target == "all" and not self.bot.device_ids:
+            raise RuntimeError("No connected devices. Run Connect all first.")
+        udids = None if target == "all" else [target]
+
+        minutes = seconds / 60.0
+        self._set_message(
+            job_id, f"Aktivitas manusia {minutes:g} menit berjalan…"
+        )
+
+        root_activities = (
+            tuple(adapter.info.main_activities) if adapter else ()
+        )
+
+        def run(driver: Any, udid: str) -> Any:
+            return human_browse(
+                driver,
+                seconds=seconds,
+                package=package,
+                root_activities=root_activities,
+                should_stop=lambda: self._is_cancelled(job_id),
+            )
+
+        tasks = self.bot.run_on_devices(
+            run, udids, max_workers=self._max_workers
+        )
+        devices: Dict[str, Any] = {}
+        ok = 0
+        first_error = ""
+        for udid, task in tasks.items():
+            if task.ok:
+                ok += 1
+                devices[udid] = {"ok": True, "result": task.result}
+            else:
+                devices[udid] = {"ok": False, "error": str(task.error)}
+                if not first_error:
+                    first_error = f"{udid}: {_job_error_note(task.error)}"
+        failed = len(devices) - ok
+
+        if self._is_cancelled(job_id):
+            raise _JobCancelled(
+                "Aktivitas manusia dibatalkan",
+                {"ok": ok, "failed": failed, "devices": devices},
+            )
+
+        message = f"Aktivitas manusia {minutes:g} menit: {ok} ok, {failed} failed"
+        summary = next(
+            (
+                entry["result"]
+                for entry in devices.values()
+                if entry.get("ok") and entry.get("result")
+            ),
+            None,
+        )
+        if summary:
+            message += (
+                f" · {summary.get('scrolls', 0)} scroll, "
+                f"{summary.get('watches', 0)} tonton, "
+                f"{summary.get('backs', 0)} back"
+            )
+        if first_error:
+            message += f" · {first_error}"
+        return {"ok": ok, "failed": failed, "devices": devices}, message
+
     def _do_action(self, payload: Dict[str, Any]) -> Any:
         platform_key = payload.get("platform", self._default_platform)
         adapter = self._platforms.get(platform_key)
@@ -2671,7 +2856,10 @@ class DashboardState:
                 )
             try:
                 self._consume_limit(platform_key, action, udid)
-                value = handler(driver, **call_params)
+                try:
+                    value = handler(driver, **call_params)
+                finally:
+                    self._return_home(adapter, driver, udid)
             except Exception:
                 self._record_analytics(platform_key, action, udid, False)
                 raise
@@ -2681,11 +2869,15 @@ class DashboardState:
         if target != "all":
             driver = self.bot.get_driver(target)
             value = run(driver, target)
+            devices = {target: {"ok": True, "result": _serialize(value)}}
             return {
                 "ok": 1,
                 "failed": 0,
-                "devices": {target: {"ok": True, "result": _serialize(value)}},
-            }, f"{adapter.label} {action} on {target}: ok"
+                "devices": devices,
+            }, (
+                f"{adapter.label} {action} on {target}: ok"
+                f"{_switch_active_note(action, devices)}"
+            )
 
         if not self.bot.device_ids:
             raise RuntimeError("No connected devices. Run Connect all first.")
@@ -2704,6 +2896,8 @@ class DashboardState:
                     first_error = f"{udid}: {_job_error_note(task.error)}"
         failed = len(devices) - ok
         message = f"{adapter.label} {action}: {ok} ok, {failed} failed"
+        # Which profile became active matters, especially for "next".
+        message += _switch_active_note(action, devices)
         if first_error:
             message += f" · {first_error}"
         return {
@@ -2736,11 +2930,12 @@ class DashboardState:
             return f"{prefix}Comment · {target_label}"
         if action in {"like", "save"}:
             return f"{prefix}{action.title()} · {target_label}"
-        if action == "reply":
-            return f"{prefix}Reply · {target_label}"
         if action == "report":
-            reason = params.get("reason", "spam")
+            reason = params.get("reason", "i_dont_like")
             return f"{prefix}Report ({reason}) · {target_label}"
+        if action == "switch":
+            account = params.get("account", "next")
+            return f"{prefix}Switch akun ({account}) · {target_label}"
         return f"{prefix}{action} · {target_label}"  # pragma: no cover
 
     # ------------------------------------------------------------------
@@ -2831,7 +3026,7 @@ class DashboardState:
                 cancellable = (
                     job["status"] == "scheduled"
                     or (
-                        job["type"] in {"bulk", "campaign"}
+                        job["type"] in {"bulk", "campaign", "human"}
                         and job["status"] in {"queued", "running"}
                     )
                 )
@@ -3442,6 +3637,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 job = self.server.state.submit_close_apps(
                     target=payload.get("target", "all"),
                     platforms=payload.get("platforms"),
+                )
+            elif parsed.path == "/api/human":
+                job = self.server.state.submit_human(
+                    target=payload.get("target", "all"),
+                    minutes=payload.get(
+                        "minutes", HUMAN_ACTIVITY_DEFAULT_MINUTES
+                    ),
+                    platform=payload.get("platform"),
+                    schedule_at=_schedule_timestamp(
+                        payload.get("schedule_at")
+                    ),
                 )
             elif parsed.path == "/api/action":
                 job = self.server.state.submit_action(

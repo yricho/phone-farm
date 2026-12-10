@@ -1,0 +1,11 @@
+{
+  "rack": "rack-01",
+  "host": "127.0.0.1",
+  "devices": [
+    {
+      "udid": "RR8M20HWKBA",
+      "appium_port": 4723,
+      "device_name": "slot-01"
+    }
+  ]
+}

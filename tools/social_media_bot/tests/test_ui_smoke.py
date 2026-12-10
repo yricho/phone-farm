@@ -363,6 +363,180 @@ class DashboardUiSmokeTests(unittest.TestCase):
             self.fail(json.dumps(response["result"]["exceptionDetails"]))
         return response["result"]["result"].get("value")
 
+    def _submit_failing_job(self, call_id):
+        """Queue an action job that fails immediately (no device connected)."""
+
+        payload = json.dumps(
+            {
+                "platform": "facebook",
+                "action": "like",
+                "target": "all",
+                "params": {"url": "https://www.facebook.com/reel/1"},
+            }
+        )
+        return self._evaluate(
+            "fetch('/api/action',{method:'POST',"
+            "headers:{'Content-Type':'application/json'},"
+            f"body:JSON.stringify({payload})}}).then(r=>r.json())",
+            call_id,
+        )
+
+    def _toast_texts(self, call_id):
+        return self._evaluate(
+            "([...document.querySelectorAll('#toasts .toast')]"
+            ".map(node => node.innerText))",
+            call_id,
+        )
+
+    def test_failed_job_shows_a_toast(self):
+        """Every failing job surfaces its error message as its own toast."""
+
+        self._submit_failing_job(6)
+        self._submit_failing_job(7)
+
+        deadline = time.time() + 15
+        toasts = []
+        while time.time() < deadline:
+            toasts = self._toast_texts(8) or []
+            if len(toasts) >= 2:
+                break
+            time.sleep(0.4)
+
+        self.assertEqual(len(toasts), 2, toasts)
+        for toast in toasts:
+            self.assertIn("No connected devices", toast)
+            self.assertIn("facebook", toast.lower())
+
+        self.assertEqual(
+            self._evaluate(
+                "([...document.querySelectorAll('#toasts .toast')]"
+                ".map(node => node.getAttribute('role')))",
+                9,
+            ),
+            ["alert", "alert"],
+        )
+
+        self._evaluate(
+            "document.querySelector('#toasts .toast .toast-close').click()", 10
+        )
+        time.sleep(0.3)
+        self.assertEqual(self._toast_texts(11), toasts[1:])
+
+        # Reloading must not replay failures that are already in the job list.
+        self.ws.call(12, "Page.reload", {"ignoreCache": True})
+        time.sleep(3.0)
+        self.assertEqual(self._toast_texts(13), [])
+
+        # A job that fails after the reload is toasted again.
+        self._submit_failing_job(14)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if self._toast_texts(15):
+                break
+            time.sleep(0.4)
+        self.assertTrue(self._toast_texts(16))
+
+    def test_switch_account_form(self):
+        """Facebook exposes "Switch account" with its own field, single mode only."""
+
+        options = self._evaluate(
+            "([...document.getElementById('action-select').options]"
+            ".map((option) => option.value))",
+            20,
+        )
+        self.assertIn("switch", options)
+        self.assertIn("like", options)
+
+        state = self._evaluate(
+            "(() => {"
+            "  const select = document.getElementById('action-select');"
+            "  document.getElementById('mode-single').click();"
+            "  select.value = 'switch';"
+            "  select.dispatchEvent(new Event('change', {bubbles: true}));"
+            "  return {"
+            "    account: !document.getElementById('field-account-wrap').hidden,"
+            "    username: !document.getElementById('field-username-wrap').hidden,"
+            "    url: !document.getElementById('field-url-wrap').hidden,"
+            "    value: document.getElementById('field-account').value,"
+            "  };"
+            "})()",
+            21,
+        )
+        self.assertTrue(state["account"])
+        self.assertFalse(state["username"])
+        self.assertFalse(state["url"])
+        self.assertEqual(state["value"], "next")
+
+        bulk = self._evaluate(
+            "(() => {"
+            "  document.getElementById('mode-bulk').click();"
+            "  const values = [...document.getElementById('action-select').options]"
+            "    .map((option) => option.value);"
+            "  document.getElementById('mode-single').click();"
+            "  return values;"
+            "})()",
+            22,
+        )
+        self.assertNotIn("switch", bulk)
+        self.assertIn("like", bulk)
+
+        self.assertIn(
+            "switch",
+            self._evaluate(
+                "([...document.getElementById('action-select').options]"
+                ".map((option) => option.value))",
+                23,
+            ),
+        )
+
+    def test_human_activity_quick_button(self):
+        """The fast button queues a human-activity job with the chosen duration."""
+
+        self.assertTrue(
+            self._evaluate(
+                "!!document.getElementById('quick-human')", 30
+            )
+        )
+        self.assertEqual(
+            self._evaluate(
+                "([...document.getElementById('human-minutes').options]"
+                ".map((option) => option.value))",
+                31,
+            ),
+            ["5", "10", "15", "30", "60"],
+        )
+        stored = self._evaluate(
+            "(() => {"
+            "  const select = document.getElementById('human-minutes');"
+            "  select.value = '10';"
+            "  select.dispatchEvent(new Event('change', {bubbles: true}));"
+            "  return localStorage.getItem('gads.human.minutes');"
+            "})()",
+            32,
+        )
+        self.assertEqual(stored, "10")
+
+        self._evaluate(
+            "document.getElementById('quick-human').click()", 33
+        )
+
+        deadline = time.time() + 15
+        labels = []
+        while time.time() < deadline:
+            labels = self._evaluate(
+                "([...document.querySelectorAll('#jobs-list .job-label')]"
+                ".map((node) => node.innerText))",
+                34,
+            ) or []
+            if any("Aktivitas manusia 10 menit" in label for label in labels):
+                break
+            time.sleep(0.5)
+
+        self.assertTrue(
+            any("Aktivitas manusia 10 menit" in label for label in labels),
+            labels,
+        )
+
     def test_dashboard_ui_smoke(self):
         result = self._evaluate(UI_EXPRESSION, 3)
         self.assertIn(result["initialTheme"], {"dark", "light"})
@@ -390,7 +564,7 @@ class DashboardUiSmokeTests(unittest.TestCase):
         self.assertTrue(result["reportFields"]["option"])
         self.assertTrue(result["reportFields"]["reasonVisible"])
         self.assertTrue(result["reportFields"]["textHidden"])
-        self.assertEqual(result["reportFields"]["reason"], "spam")
+        self.assertEqual(result["reportFields"]["reason"], "i_dont_like")
         self.assertEqual(result["v2View"]["view"], "v2")
         self.assertFalse(result["v2View"]["overflow"])
         self.assertEqual(result["console"]["view"], "v3")

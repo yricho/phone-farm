@@ -35,10 +35,12 @@ class ThreadsPlatform(PlatformAdapter):
             "comment": ("url", "text"),
             "like": ("url",),
             "save": ("url",),
-            "reply": ("url", "text"),
         },
         notes="Threads mendukung posting teks, follow dan balasan.",
     )
+
+    #: Best effort: the Threads app handles its own web home link.
+    home_links = ("https://www.threads.net/",)
     post_max_chars = 500
     comment_max_chars = 500
 

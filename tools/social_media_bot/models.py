@@ -18,6 +18,9 @@ __all__ = [
     "STATUS_REPORTED",
     "STATUS_ALREADY_REPORTED",
     "STATUS_SAVED",
+    "STATUS_SWITCHED",
+    "STATUS_ALREADY_ACTIVE",
+    "SwitchResult",
 ]
 
 STATUS_FOLLOWED = "followed"
@@ -29,6 +32,8 @@ STATUS_SAVED = "saved"
 STATUS_REPLIED = "replied"
 STATUS_REPORTED = "reported"
 STATUS_ALREADY_REPORTED = "already_reported"
+STATUS_SWITCHED = "switched"
+STATUS_ALREADY_ACTIVE = "already_active"
 
 
 @dataclass(frozen=True)
@@ -76,7 +81,7 @@ class CommentResult:
 
 @dataclass(frozen=True)
 class EngagementResult:
-    """Outcome of like/save/reply actions."""
+    """Outcome of like/save/report actions."""
 
     target_url: str
     action: str
@@ -92,3 +97,18 @@ class EngagementResult:
             STATUS_REPORTED,
             STATUS_ALREADY_REPORTED,
         }
+
+
+@dataclass(frozen=True)
+class SwitchResult:
+    """Outcome of a Facebook "switch account" action."""
+
+    account: str
+    status: str
+    from_account: str = ""
+    to_account: str = ""
+
+    @property
+    def switched(self) -> bool:
+        """``True`` only when the profile actually changed."""
+        return self.status == STATUS_SWITCHED
