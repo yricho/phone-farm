@@ -728,6 +728,12 @@ class PlatformAdapter:
     dry_run_actions: Tuple[str, ...] = ()
     #: True when :meth:`read_account` can report the signed-in profile.
     can_read_account: bool = False
+    #: Other package names of the same app (regional builds), used to open
+    #: and close it on phones that do not have ``info.package``.
+    alt_packages: Tuple[str, ...] = ()
+    #: How :func:`human_activity.human_browse` moves through the app:
+    #: ``"feed"`` (scroll and read) or ``"video"`` (one video per swipe).
+    browse_style: str = "feed"
     #: Re-check the screen after comment/like/save and fail when the action
     #: did not register. Only enable it once the platform's "done" labels
     #: (liked_locators, saved_locators, comment list) are verified on a phone.

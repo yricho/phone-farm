@@ -842,8 +842,32 @@ curl -s -X POST http://127.0.0.1:8080/api/human \
   -d '{"target":"all","minutes":5}'
 ```
 
+**Aplikasi** (select di panel *Aktivitas manusia*, API `"platform"`):
+
+| Pilihan | Perilaku |
+| --- | --- |
+| `facebook`, `instagram`, `threads`, `x` | aplikasi dibuka di beranda, lalu pola feed di atas |
+| `tiktok` | pola **video**: satu swipe = video berikutnya, ditonton 4–28 detik, Back sangat jarang; TikTok regional (`com.ss.android.ugc.trill`) dikenali |
+| `mix` (*Campuran*) | pindah acak antar aplikasi yang terpasang, 1–3 menit per aplikasi, tidak dua kali berturut-turut di aplikasi yang sama |
+
+Aplikasi selalu dibuka dulu. Kalau aplikasinya tidak terpasang, job gagal
+dengan pesan "tidak terpasang", supaya tidak scroll di layar lain. Untuk
+setiap aplikasi, Back dilewati saat sudah di layar utamanya
+(`InstagramMainActivity`, `BarcelonaActivity`, `MainActivity`,
+`SplashActivity`), sehingga aplikasi tidak tertutup. `target` bisa berisi
+`"all"`, satu udid, atau daftar udid: dashboard mengirim HP yang dipilih di
+grid.
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/human \
+  -H 'Content-Type: application/json' \
+  -d '{"target":["R58M0001","R58M0002"],"platform":"mix","minutes":10}'
+```
+
 Hasil job menyertakan statistik, mis.
 `Aktivitas manusia 5 menit: 1 ok, 0 failed · 41 scroll, 9 tonton, 4 back`.
+Untuk mode campuran, waktu per aplikasi ikut dicantumkan, mis.
+`· X 2m, Instagram 2m`.
 Job `human` bisa dibatalkan dari tombol **Cancel** (dicek di tengah jeda,
 jadi berhenti dalam < 1 detik) dan tidak memakai daily limit.
 
@@ -1132,6 +1156,83 @@ Baris **Stream** di panel menampilkan sumber frame dan fps.
 - **Layar penuh**: tombol di pojok tile (atau klik dua kali) membuka live view.
 - **Tema**: tombol di sidebar (otomatis / terang / gelap).
 
+### Buka & tutup aplikasi (menu **Aplikasi** di header)
+
+Target menu ini adalah HP yang dipilih di grid. Kalau tidak ada yang dipilih,
+semua HP online.
+
+- **Buka** Facebook / Instagram / Threads / TikTok / X:
+  - aplikasi dicek sudah terpasang, lalu dibuka di beranda;
+  - job baru dianggap ok kalau aplikasi benar-benar tampil di layar;
+  - TikTok regional (`com.ss.android.ugc.trill`, misalnya Indonesia) dikenali
+    otomatis.
+- **Tutup aplikasi sosmed**: kelima aplikasi di atas dihentikan lewat Appium.
+- **Tutup semua aplikasi** (dengan konfirmasi):
+  - semua aplikasi yang sedang berjalan dihentikan paksa lewat `adb`, satu
+    perintah per HP;
+  - yang dihentikan: aplikasi pihak ketiga, aplikasi di Recents, dan
+    aplikasi sosmed (Facebook bawaan Samsung adalah aplikasi sistem);
+  - keyboard, launcher, dan layanan Appium (`io.appium.*`) tidak ikut
+    ditutup, sehingga sesi tetap tersambung;
+  - HP lalu kembali ke layar utama;
+  - HP yang tidak terlihat di `adb` mesin ini hanya ditutup aplikasi sosmednya.
+
+API: `POST /api/apps/open {"platform", "target"}` dan
+`POST /api/apps/close-all {"scope": "all"|"social", "target"}`. `target` bisa
+berisi `"all"`, satu udid, atau daftar udid.
+
+### Server Appium & deteksi HP otomatis (rack besar, mis. 20 HP)
+
+Dashboard bisa menjalankan server Appium sendiri, jadi `start-appium.sh`
+tidak wajib lagi. Ini hanya berlaku bila host Appium di manifest adalah
+mesin ini (`127.0.0.1`/`localhost`).
+
+- **Start** (sidebar, *Server Appium*): menyalakan server yang mati untuk
+  semua port di rack. Server yang sudah jalan dibiarkan.
+- **Restart**: mematikan lalu menyalakan semua server, 4 sekaligus. HP yang
+  tersambung diputus dulu lalu disambungkan lagi. Untuk satu HP saja, pakai
+  tombol **Restart Appium** di layar penuh, atau klik tanda *Appium mati* di
+  tile.
+- Setiap server menulis `appium-<port>.log` dan `appium-<port>.pid` di folder
+  manifest (sama seperti `start-appium.sh`). Server tetap jalan walau
+  dashboard di-restart.
+- Hanya proses Appium yang dihentikan. Kalau port dipakai program lain,
+  dashboard menolak dan menampilkan alasannya.
+- `appium` dicari di `PATH`. Folder node dari nvm ditambahkan otomatis, dan
+  `ANDROID_HOME` diisi dari `~/Library/Android/sdk` bila kosong. Untuk
+  executable lain, isi `GADS_APPIUM_BIN=/path/ke/appium`.
+
+**Deteksi HP otomatis** (sakelar di sidebar, aktif secara bawaan) memeriksa
+`adb devices` tiap ~5 detik:
+
+1. **HP baru** dengan status `device` → ditambahkan ke manifest dengan slot
+   dan port berikutnya (`slot-03`, `4725`, …). Server Appium-nya dinyalakan,
+   lalu HP disambungkan. HP lain tidak diputus.
+2. **Server Appium mati** untuk HP yang terlihat di ADB → dinyalakan lagi
+   (paling cepat sekali per 90 detik per port). Server yang Anda hentikan
+   sendiri tidak dinyalakan otomatis sampai Anda menekan Start.
+3. HP `unauthorized`/`offline` muncul di banner beserta petunjuknya (misalnya
+   ketuk *Izinkan* pada dialog USB debugging di HP).
+
+Matikan lewat sakelar, atau jalankan dashboard dengan `--no-auto-devices`.
+Pilihan terakhir di sakelar diingat di file state.
+
+Agar 20 sesi tidak berebut port, setiap HP lokal mendapat `systemPort`
+UiAutomator2 sendiri: port Appium 4723 → 8200, 4724 → 8201, dan seterusnya.
+Sebelum membuat sesi, forward `adb` lama milik HP itu (sisa sesi yang tidak
+ditutup, misalnya saat dashboard crash) dihapus. Tanpa itu muncul error
+*"local port #8200 is busy"*.
+
+Catatan untuk 20 HP:
+- **RAM:** setiap server Appium adalah proses Node (~100–200 MB); 20 server
+  ≈ 2–4 GB.
+- **Connect:** `--workers` menentukan berapa HP yang disambungkan bersamaan.
+  Untuk 20 HP, `--workers 6`–`8` jauh lebih cepat daripada `3`.
+- **Hub:** pakai hub USB berdaya sendiri. Kalau HP sering berstatus
+  `offline`, biasanya penyebabnya daya atau kabel.
+- **Antrean job:** job dijalankan satu per satu. Penambahan HP otomatis
+  menunggu job yang sedang berjalan selesai.
+
 ### Console V3 (grid semua HP)
 
 Tampilan alternatif untuk memantau dan mengendalikan banyak HP sekaligus tanpa
@@ -1295,7 +1396,7 @@ API yang dipakai UI:
 | `POST` | `/api/action` | `{"platform": "...", "action": "follow\|post\|comment\|like\|save\|report\|switch", "target": "all\|<udid>", "params": {...}, "schedule_at": "ISO-8601 optional"}` |
 | `POST` | `/api/bulk` | `{"platform": ..., "action": ..., "target": ..., "items": ["..."], "interval": 0, "retries": 0, "schedule_at": "optional"}` |
 | `POST` | `/api/campaign` | `{"text": "...", "platforms": ["facebook", "x"], "target": "all", "interval": 5, "schedule_at": "optional"}` |
-| `POST` | `/api/human` | `{"target": "all\|<udid>", "minutes": 5, "schedule_at": "optional"}` — sesi aktivitas manusia (scroll/tonton/back) lalu diam; `minutes` 0–60 |
+| `POST` | `/api/human` | `{"target": "all\|<udid>\|[udid,…]", "platform": "facebook\|instagram\|threads\|tiktok\|x\|mix", "minutes": 5, "schedule_at": "optional"}` — buka aplikasi, sesi aktivitas manusia (scroll/tonton/back) lalu ke layar utama; `minutes` 0–60 |
 | `POST` | `/api/health` | Health check Appium untuk device ter-connect |
 | `GET` | `/api/automation` | Limits, usage, dan analytics hari ini |
 | `POST` | `/api/automation` | Body `{"limits": {"follow": 30, ...}}` |

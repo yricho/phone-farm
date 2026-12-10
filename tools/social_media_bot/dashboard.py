@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import queue
+import random
 import re
 import socket
 import struct
@@ -78,6 +79,7 @@ try:  # Support both package and direct-script execution.
     from .ai_text import API_KEY_ENV as AI_KEY_ENV
     from .ai_text import AiTextError
     from .ai_text import from_env as ai_text_from_env
+    from .appium_manager import AppiumManagerError, AppiumServerManager
     from .rack import Rack, DeviceSpec, load_rack
     from .social_media_bot import DeviceNotConnectedError, SocialMediaBot
 except ImportError:  # pragma: no cover - direct script execution
@@ -93,6 +95,7 @@ except ImportError:  # pragma: no cover - direct script execution
     from ai_text import API_KEY_ENV as AI_KEY_ENV
     from ai_text import AiTextError
     from ai_text import from_env as ai_text_from_env
+    from appium_manager import AppiumManagerError, AppiumServerManager
     from rack import Rack, DeviceSpec, load_rack
     from social_media_bot import DeviceNotConnectedError, SocialMediaBot
 
@@ -124,6 +127,18 @@ DEVICE_HEALTH_TTL = 5.0
 ARTIFACT_NAME = re.compile(r"^[A-Za-z0-9_-]+-\d{8}-\d{6}\.(png|xml)$")
 #: How long a "session restored" badge stays on a tile.
 RECONNECT_BADGE_SECONDS = 10 * 60
+#: Human activity platform value that hops between all installed apps.
+HUMAN_MIX = "mix"
+#: Seconds spent in one app before a mixed session moves to another.
+HUMAN_MIX_STRETCH = (60.0, 180.0)
+#: Appium servers started/restarted in parallel (each is a Node process that
+#: needs a few seconds of CPU to boot; 20 at once slows every one down).
+APPIUM_PARALLEL = 4
+#: A server the auto mode started is not started again for this long, so a
+#: server that crashes on boot does not loop.
+APPIUM_AUTO_COOLDOWN = 90.0
+#: Hosts whose Appium servers run on this machine (and can be managed).
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1"}
 
 
 def _short_error(message: Optional[str], limit: int = CONNECT_ERROR_LIMIT) -> str:
@@ -379,6 +394,98 @@ def close_apps(driver: Any, packages: Sequence[str]) -> Dict[str, Any]:
             pass
 
     return {"closed": closed, "skipped": skipped, "failed": failed}
+
+
+#: Never force-stopped by "close all apps": the Appium/UiAutomator2 helpers on
+#: the phone (stopping them ends the session).
+PROTECTED_PACKAGE_PREFIXES = ("io.appium.",)
+#: ``am force-stop`` calls per ``adb shell`` (keeps the command line short).
+FORCE_STOP_CHUNK = 25
+
+
+def close_all_apps(
+    udid: str,
+    *,
+    adb: str = "adb",
+    also: Sequence[str] = (),
+    run: Callable[..., Any] = subprocess.run,
+    timeout: float = 20.0,
+) -> Dict[str, Any]:
+    """Force-stop every running user-facing app on one phone over adb.
+
+    "User-facing" = installed third-party apps, apps in Recents and *also*
+    (the platform apps): Samsung ships Facebook as a *system* app, so it is
+    missing from ``pm list packages -3``. One ``adb shell`` collects all of
+    that plus the running processes, keyboard and launcher; a second one
+    force-stops the running ones (Appium helpers, keyboard and launcher are
+    kept) and the phone is left on its home screen. Apps that are not
+    running are skipped, so it stays fast with many phones.
+    """
+
+    probe = (
+        "echo ==PKG; pm list packages -3; "
+        "echo ==PS; (ps -A -o NAME= 2>/dev/null || ps); "
+        "echo ==IME; settings get secure default_input_method; "
+        "echo ==HOME; cmd package resolve-activity --brief "
+        "-a android.intent.action.MAIN -c android.intent.category.HOME; "
+        "echo ==RECENT; dumpsys activity recents | grep -o 'realActivity=[^ }]*'"
+    )
+    output = _adb_shell(run, adb, udid, probe, timeout)
+    sections: Dict[str, List[str]] = {}
+    current = ""
+    for raw in output.splitlines():
+        line = raw.strip()
+        if line.startswith("==") and line[2:] in {"PKG", "PS", "IME", "HOME", "RECENT"}:
+            current = line[2:]
+            sections[current] = []
+        elif line and current:
+            sections[current].append(line)
+
+    installed = [
+        line.split(":", 1)[1] for line in sections.get("PKG", []) if line.startswith("package:")
+    ]
+    # "realActivity={com.facebook.katana/com.facebook.katana.X"
+    recents = [
+        line.split("=", 1)[1].lstrip("{").split("/")[0]
+        for line in sections.get("RECENT", []) if "=" in line
+    ]
+    candidates = set(installed) | set(recents) | set(also)
+    # Process names are "<package>" or "<package>:<service>" (last column)
+    running = {line.split()[-1].split(":")[0] for line in sections.get("PS", [])}
+    kept = set()
+    for key in ("IME", "HOME"):
+        for line in sections.get(key, []):
+            if "/" in line:
+                kept.add(line.split("/")[0].strip())
+    targets: List[str] = []
+    protected: List[str] = []
+    for package in sorted(candidates):
+        if not package or package not in running:
+            continue
+        if package in kept or package.startswith(PROTECTED_PACKAGE_PREFIXES):
+            protected.append(package)
+            continue
+        targets.append(package)
+
+    for start in range(0, len(targets), FORCE_STOP_CHUNK):
+        chunk = targets[start:start + FORCE_STOP_CHUNK]
+        _adb_shell(run, adb, udid, "; ".join(f"am force-stop {p}" for p in chunk), timeout)
+    _adb_shell(run, adb, udid, f"input keyevent {KEYCODE_HOME}", timeout)
+    return {"closed": targets, "kept": protected, "method": "adb"}
+
+
+def _adb_shell(run: Callable[..., Any], adb: str, udid: str, script: str, timeout: float) -> str:
+    try:
+        result = run(
+            [adb, "-s", udid, "shell", script],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"adb gagal: {exc}") from exc
+    if result.returncode != 0:
+        detail = " ".join((result.stderr or result.stdout or "").split())[:200]
+        raise RuntimeError(f"adb gagal: {detail or result.returncode}")
+    return result.stdout or ""
 
 
 class RawFrame:
@@ -1518,6 +1625,13 @@ class ScreenStreamManager:
         for stream in streams:
             stream.close()
 
+    def close_device(self, udid: str) -> None:
+        """Stop the live stream of one phone (its session is going away)."""
+        with self._lock:
+            stream = self._streams.pop(udid, None)
+        if stream is not None:
+            stream.close()
+
     def set_bot(self, bot: Any) -> None:
         """Point the manager at a new bot when the Appium host changes."""
 
@@ -1584,6 +1698,8 @@ class DashboardState:
         stream_quality: int = DEFAULT_STREAM_QUALITY,
         mjpeg_url: Optional[str] = None,
         mjpeg_token: Optional[str] = None,
+        appium_manager: Any = None,
+        auto_devices: bool = False,
     ) -> None:
         self.bot = bot
         self.rack = rack
@@ -1627,6 +1743,25 @@ class DashboardState:
         }
         self._health_lock = threading.Lock()
         self._health_refreshing = False
+        # Local Appium servers: started/restarted from the dashboard
+        host = str(getattr(bot, "host", rack.host or "127.0.0.1") or "127.0.0.1")
+        if appium_manager is None and host in LOCAL_HOSTS:
+            log_dir = (
+                self._manifest_path.resolve().parent
+                if self._manifest_path is not None
+                else Path(__file__).resolve().parent
+            )
+            appium_manager = AppiumServerManager(
+                host="127.0.0.1" if host == "0.0.0.0" else host, log_dir=log_dir
+            )
+        self.appium = appium_manager
+        #: New USB phones are added to the rack, get an Appium server and are
+        #: connected; dead servers of attached phones are started again.
+        self._auto_devices = bool(auto_devices)
+        self._auto_busy: set = set()  # serials/ports with an auto job queued
+        self._auto_started: Dict[int, float] = {}
+        #: Seconds an opened app gets to come to the foreground.
+        self.open_app_wait = 8.0
         self._max_workers = max(1, int(max_workers))
         if platforms is not None:
             self._platforms = dict(platforms)
@@ -1773,6 +1908,10 @@ class DashboardState:
                 for udid, entry in accounts.items()
                 if isinstance(entry, Mapping) and entry.get("name")
             }
+        # The last choice in the UI wins, unless the mode is off at start-up
+        # (tests, --no-auto-devices)
+        if self._auto_devices and isinstance(data.get("auto_devices"), bool):
+            self._auto_devices = data["auto_devices"]
         app_accounts = data.get("app_accounts")
         if isinstance(app_accounts, Mapping):
             for udid, per_app in app_accounts.items():
@@ -1857,6 +1996,7 @@ class DashboardState:
                     udid: {key: dict(entry) for key, entry in per_app.items()}
                     for udid, per_app in self._app_accounts.items()
                 },
+                "auto_devices": self._auto_devices,
                 "scheduled": scheduled,
             }
         temporary = self._state_path.with_name(
@@ -2171,6 +2311,182 @@ class DashboardState:
             label,
         )
 
+    def _target_list(self, target: Any) -> Optional[List[str]]:
+        """``None`` for every connected phone, else the validated UDIDs."""
+        if target in (None, "", "all"):
+            return None
+        items = target if isinstance(target, list) else [target]
+        known = {spec.udid for spec in self.rack.devices}
+        udids = [str(item) for item in items]
+        unknown = [udid for udid in udids if udid not in known]
+        if unknown or not udids:
+            raise ValueError(f"unknown target device {', '.join(unknown) or target!r}")
+        return list(dict.fromkeys(udids))
+
+    def _package_for(self, key: str) -> str:
+        adapter = self._platforms.get(key)
+        if adapter is None:
+            raise ValueError(f"unknown platform {key!r}")
+        package = adapter.info.package
+        if "." not in package:  # legacy/test adapters carry a placeholder
+            package = {
+                a.info.key: a.info.package for a in default_platforms().values()
+            }.get(key, "")
+        if not package:
+            raise ValueError(f"no app package for {key!r}")
+        return package
+
+    @staticmethod
+    def _where(udids: Optional[List[str]]) -> str:
+        if udids is None:
+            return "semua HP"
+        return udids[0] if len(udids) == 1 else f"{len(udids)} HP"
+
+    def submit_open_app(self, platform: Any, target: Any = "all") -> Dict[str, Any]:
+        """Queue a job that opens one platform's app on its home feed."""
+        key = str(platform or "")
+        package = self._package_for(key)
+        udids = self._target_list(target)
+        label = f"Buka {self._platforms[key].label} · {self._where(udids)}"
+        packages = [package] + [
+            p for p in getattr(self._platforms[key], "alt_packages", ()) if p != package
+        ]
+        return self._submit(
+            "open_app",
+            {"platform": key, "package": package, "packages": packages, "udids": udids},
+            label,
+        )
+
+    def submit_close_all(self, target: Any = "all", scope: str = "all") -> Dict[str, Any]:
+        """Queue closing every running app (``all``) or the platform apps."""
+        if scope not in {"all", "social"}:
+            raise ValueError("scope must be all or social")
+        udids = self._target_list(target)
+        packages = []
+        for key in self._platforms:
+            packages.append(self._package_for(key))
+            packages.extend(getattr(self._platforms[key], "alt_packages", ()))
+        name = "semua aplikasi" if scope == "all" else "aplikasi sosmed"
+        return self._submit(
+            "close_all",
+            {"scope": scope, "udids": udids, "packages": list(dict.fromkeys(packages))},
+            f"Tutup {name} · {self._where(udids)}",
+        )
+
+    def _collect(self, tasks: Mapping[str, Any], title: str, note: Callable[[Any], str]) -> Any:
+        devices: Dict[str, Any] = {}
+        notes: List[str] = []
+        first_error = ""
+        for udid, task in tasks.items():
+            if task.ok:
+                devices[udid] = {"ok": True, "result": task.result}
+                extra = note(task.result)
+                if extra:
+                    notes.append(f"{udid}: {extra}")
+            else:
+                devices[udid] = {"ok": False, "error": str(task.error)}
+                if not first_error:
+                    first_error = f"{udid}: {_job_error_note(task.error)}"
+        ok = sum(1 for entry in devices.values() if entry["ok"])
+        failed = len(devices) - ok
+        message = f"{title}: {ok} ok, {failed} failed"
+        if notes and len(notes) <= 3:
+            message += " · " + ", ".join(notes)
+        if first_error:
+            message += f" · {first_error}"
+        return {"ok": ok, "failed": failed, "devices": devices}, message
+
+    def _do_open_app(self, payload: Dict[str, Any]) -> Any:
+        key = payload["platform"]
+        adapter = self._platforms[key]
+        package = payload["package"]
+        if not self.bot.device_ids:
+            raise RuntimeError("No connected devices. Run Connect all first.")
+
+        def run(driver: Any, udid: str) -> Any:
+            driver = self._live_driver(driver, udid)
+            chosen, foreground = self._open_platform_app(driver, adapter)
+            return {"package": chosen, "foreground": foreground}
+
+        tasks = self.bot.run_on_devices(run, payload.get("udids"), max_workers=self._max_workers)
+        return self._collect(tasks, f"Buka {adapter.label}", lambda result: "")
+
+    def _installed_package(self, driver: Any, adapter: Any) -> Optional[str]:
+        """The package of *adapter*'s app on this phone, ``None`` if missing."""
+        package = self._package_for(adapter.info.key)
+        candidates = [package] + [
+            p for p in getattr(adapter, "alt_packages", ()) if p != package
+        ]
+        installed = getattr(driver, "is_app_installed", None)
+        if not callable(installed):
+            return package
+        for candidate in candidates:
+            try:
+                present = installed(candidate)
+            except Exception:
+                present = None  # unknown: try it
+            if present is not False:
+                return candidate
+        return None
+
+    def _open_platform_app(self, driver: Any, adapter: Any) -> Tuple[str, bool]:
+        """Open *adapter*'s app on its home feed; ``(package, in_front)``."""
+        chosen = self._installed_package(driver, adapter)
+        if chosen is None:
+            raise RuntimeError(f"{adapter.label} tidak terpasang di HP ini")
+        if chosen == self._package_for(adapter.info.key):
+            opened = adapter.go_home(driver)
+        else:
+            # Regional build (e.g. TikTok "trill"): the adapter's deep links
+            # target the main package, so just bring it up
+            driver.activate_app(chosen)
+            opened = True
+        state = None
+        query = getattr(driver, "query_app_state", None)
+        if callable(query):
+            deadline = time.monotonic() + self.open_app_wait
+            while True:
+                try:
+                    state = int(query(chosen))
+                except Exception:
+                    state = None
+                    break
+                if state == 4 or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
+        if state is not None and state != 4:
+            raise RuntimeError(f"{adapter.label} tidak tampil di layar")
+        if state is None and not opened:
+            raise RuntimeError(f"{adapter.label} gagal dibuka")
+        return chosen, state == 4
+
+    def _do_close_all(self, payload: Dict[str, Any]) -> Any:
+        scope = payload.get("scope", "all")
+        packages = list(payload.get("packages") or [])
+        if not self.bot.device_ids:
+            raise RuntimeError("No connected devices. Run Connect all first.")
+        adb_states = (self._device_health().get("adb") or {})
+
+        def run(driver: Any, udid: str) -> Any:
+            if scope == "all" and adb_states.get(udid) == "device":
+                # Local phone: every running app, in one adb round trip
+                return close_all_apps(udid, adb=self.screen_streams.adb, also=packages)
+            # Remote phone (no adb here) or "social": the platform apps only
+            outcome = close_apps(self._live_driver(driver, udid), packages)
+            if outcome["failed"]:
+                raise RuntimeError(
+                    "; ".join(f"{p}: {e}" for p, e in outcome["failed"].items())
+                )
+            return {**outcome, "method": "appium"}
+
+        def note(result: Any) -> str:
+            closed = (result or {}).get("closed") or []
+            return f"{len(closed)} ditutup"
+
+        tasks = self.bot.run_on_devices(run, payload.get("udids"), max_workers=self._max_workers)
+        title = "Tutup semua aplikasi" if scope == "all" else "Tutup aplikasi sosmed"
+        return self._collect(tasks, title, note)
+
     def submit_health(
         self,
         target: str = "all",
@@ -2385,7 +2701,7 @@ class DashboardState:
 
         platform_key = platform or self._default_platform
         adapter = self._platforms.get(platform_key)
-        if adapter is None:
+        if adapter is None and platform_key != HUMAN_MIX:
             raise ValueError(f"unknown platform {platform_key!r}")
         try:
             length = float(minutes)
@@ -2395,19 +2711,16 @@ class DashboardState:
             raise ValueError(
                 f"minutes must be between 0 and {HUMAN_ACTIVITY_MAX_MINUTES:g}"
             )
-        if target != "all":
-            known = {spec.udid for spec in self.rack.devices}
-            if target not in known:
-                raise ValueError(f"unknown target device {target!r}")
-
-        target_label = "all devices" if target == "all" else target
+        udids = self._target_list(target)
+        name = adapter.label if adapter is not None else "Campuran"
         label = (
-            f"{adapter.label} · Aktivitas manusia {length:g} menit · "
-            f"{target_label}"
+            f"{name} · Aktivitas manusia {length:g} menit · "
+            f"{'all devices' if udids is None else self._where(udids)}"
         )
         payload: Dict[str, Any] = {
             "platform": platform_key,
-            "target": target,
+            # one UDID stays a string (older clients/scheduled jobs)
+            "target": "all" if udids is None else (udids[0] if len(udids) == 1 else udids),
             "seconds": length * 60.0,
         }
         return self._submit("human", payload, label, schedule_at=schedule_at)
@@ -2704,6 +3017,14 @@ class DashboardState:
                 result, message = self._do_health(payload)
             elif job_type == "account":
                 result, message = self._do_account(payload)
+            elif job_type == "appium":
+                result, message = self._do_appium(payload)
+            elif job_type == "open_app":
+                result, message = self._do_open_app(payload)
+            elif job_type == "close_all":
+                result, message = self._do_close_all(payload)
+            elif job_type == "auto_add":
+                result, message = self._do_auto_add(payload)
             else:  # pragma: no cover - guarded by _submit callers
                 raise ValueError(f"unknown job type {job_type!r}")
         except _JobCancelled as exc:
@@ -2736,7 +3057,7 @@ class DashboardState:
                 # Nothing came up: report the job as failed instead of
                 # "succeeded" with a 0/N message, so the badge is not misleading.
                 status = "failed"
-        if job_type in {"action", "account"} and isinstance(result, dict):
+        if job_type in {"action", "account", "appium", "auto_add", "open_app", "close_all", "human"} and isinstance(result, dict):
             if result.get("failed") and not result.get("ok"):
                 # Every device failed: surface the error (and UI dump path).
                 status = "failed"
@@ -3162,32 +3483,40 @@ class DashboardState:
 
         platform_key = payload.get("platform", self._default_platform)
         adapter = self._platforms.get(platform_key)
-        package = adapter.info.package if adapter else ""
         seconds = float(payload.get("seconds", HUMAN_ACTIVITY_SECONDS))
         target = payload.get("target", "all")
 
         if target == "all" and not self.bot.device_ids:
             raise RuntimeError("No connected devices. Run Connect all first.")
-        udids = None if target == "all" else [target]
+        udids = None if target == "all" else (list(target) if isinstance(target, list) else [target])
 
         minutes = seconds / 60.0
         self._set_message(
             job_id, f"Aktivitas manusia {minutes:g} menit berjalan…"
         )
 
-        root_activities = (
-            tuple(adapter.info.main_activities) if adapter else ()
-        )
+        def stop() -> bool:
+            return self._is_cancelled(job_id)
+
+        def browse(driver: Any, app: Any, length: float, last: bool) -> Dict[str, Any]:
+            package, _ = self._open_platform_app(driver, app)
+            return human_browse(
+                driver,
+                seconds=length,
+                package=package,
+                root_activities=tuple(app.info.main_activities),
+                should_stop=stop,
+                style=getattr(app, "browse_style", "feed"),
+                go_home_after=last,
+            )
 
         def run(driver: Any, udid: str) -> Any:
             driver = self._live_driver(driver, udid)
-            return human_browse(
-                driver,
-                seconds=seconds,
-                package=package,
-                root_activities=root_activities,
-                should_stop=lambda: self._is_cancelled(job_id),
-            )
+            if adapter is not None:
+                stats = browse(driver, adapter, seconds, True)
+                stats["apps"] = {adapter.info.key: stats["seconds"]}
+                return stats
+            return self._browse_mix(driver, seconds, browse, stop)
 
         tasks = self.bot.run_on_devices(
             run, udids, max_workers=self._max_workers
@@ -3226,9 +3555,67 @@ class DashboardState:
                 f"{summary.get('watches', 0)} tonton, "
                 f"{summary.get('backs', 0)} back"
             )
+            apps = summary.get("apps") or {}
+            if len(apps) > 1:
+                labels = {key: a.label for key, a in self._platforms.items()}
+                message += " · " + ", ".join(
+                    f"{labels.get(key, key)} {value / 60:.0f}m" for key, value in apps.items()
+                )
         if first_error:
             message += f" · {first_error}"
         return {"ok": ok, "failed": failed, "devices": devices}, message
+
+    def _browse_mix(
+        self,
+        driver: Any,
+        seconds: float,
+        browse: Callable[[Any, Any, float, bool], Dict[str, Any]],
+        stop: Callable[[], bool],
+    ) -> Dict[str, Any]:
+        """Hop between the installed apps in random 1-3 minute stretches."""
+        rng = random.Random()
+        apps = [a for a in self._platforms.values() if self._installed_package(driver, a)]
+        if not apps:
+            raise RuntimeError("Tidak ada aplikasi sosmed yang terpasang di HP ini")
+        totals: Dict[str, Any] = {"seconds": 0.0, "scrolls": 0, "watches": 0, "backs": 0,
+                                  "cancelled": False, "apps": {}}
+        started = time.monotonic()
+        previous = None
+        while not stop():
+            # Wall clock, or the time the apps report (whichever is further)
+            used = max(time.monotonic() - started, totals["seconds"])
+            remaining = seconds - used
+            if remaining < 15:
+                break
+            choices = [a for a in apps if a is not previous] or apps
+            app = rng.choice(choices)
+            stretch = min(remaining, rng.uniform(*HUMAN_MIX_STRETCH))
+            if remaining - stretch < 30:  # do not leave a tiny tail
+                stretch = remaining
+            last = stretch >= remaining - 1
+            try:
+                stats = browse(driver, app, stretch, last)
+            except RuntimeError:
+                # e.g. the app would not open: try the others
+                apps = [a for a in apps if a is not app]
+                if not apps:
+                    raise
+                continue
+            for key in ("seconds", "scrolls", "watches", "backs"):
+                totals[key] += stats.get(key, 0)
+            totals["apps"][app.info.key] = totals["apps"].get(app.info.key, 0) + stats.get("seconds", 0)
+            previous = app
+            if stats.get("cancelled"):
+                totals["cancelled"] = True
+                break
+        totals["seconds"] = round(totals["seconds"], 1)
+        press = getattr(driver, "press_keycode", None)
+        if callable(press):
+            try:
+                press(KEYCODE_HOME)
+            except Exception:
+                pass
+        return totals
 
     def _do_action(self, payload: Dict[str, Any]) -> Any:
         platform_key = payload.get("platform", self._default_platform)
@@ -3448,6 +3835,319 @@ class DashboardState:
         detail["artifacts"] = names
         return detail
 
+    # ------------------------------------------------------------------
+    # Appium servers and automatic device detection
+    # ------------------------------------------------------------------
+    def _require_appium(self) -> Any:
+        if self.appium is None:
+            raise ValueError(
+                "Appium berjalan di host lain; start/restart hanya bisa untuk "
+                "server lokal (127.0.0.1)"
+            )
+        return self.appium
+
+    def _ports_for(self, target: Any) -> List[int]:
+        specs = list(self.rack.devices)
+        if target in (None, "", "all"):
+            ports = {int(spec.appium_port) for spec in specs}
+        elif isinstance(target, int) or str(target).isdigit():
+            ports = {int(target)}
+            if not any(int(spec.appium_port) == int(target) for spec in specs):
+                raise ValueError(f"port {target} tidak ada di rack")
+        else:
+            match = [spec for spec in specs if spec.udid == str(target)]
+            if not match:
+                raise ValueError(f"unknown device {target!r}")
+            ports = {int(match[0].appium_port)}
+        if not ports:
+            raise ValueError("rack masih kosong")
+        return sorted(ports)
+
+    def submit_appium(self, op: str, target: Any = "all") -> Dict[str, Any]:
+        """Queue a start/restart/stop of the Appium server(s) of *target*."""
+        self._require_appium()
+        if op not in {"start", "restart", "stop"}:
+            raise ValueError("op must be start, restart or stop")
+        ports = self._ports_for(target)
+        names = {"start": "Start", "restart": "Restart", "stop": "Stop"}
+        where = "semua" if target in (None, "", "all") else str(target)
+        return self._submit(
+            "appium",
+            {"op": op, "ports": ports},
+            f"{names[op]} Appium · {where} ({len(ports)} port)",
+        )
+
+    def _do_appium(self, payload: Dict[str, Any]) -> Any:
+        manager = self._require_appium()
+        op = payload.get("op")
+        ports = [int(port) for port in payload.get("ports") or []]
+
+        def one(port: int) -> Tuple[int, Dict[str, Any]]:
+            udids = [
+                spec.udid for spec in self.rack.devices if int(spec.appium_port) == port
+            ]
+            connected = [udid for udid in udids if udid in self.bot.device_ids]
+            if op in {"restart", "stop"}:
+                # The session dies with the server: close it cleanly first
+                for udid in connected:
+                    self.screen_streams.close_device(udid)
+                    try:
+                        self.bot.disconnect_device(udid, ignore_missing=True)
+                    except Exception:
+                        logging.getLogger(LOGGER_NAME).debug(
+                            "disconnect before %s failed for %s", op, udid, exc_info=True
+                        )
+            try:
+                if op == "start":
+                    outcome = manager.start(port)
+                elif op == "restart":
+                    outcome = manager.restart(port)
+                else:
+                    outcome = manager.stop(port)
+            except (AppiumManagerError, ValueError, OSError) as exc:
+                return port, {"ok": False, "error": str(exc), "udids": udids}
+            if op == "stop":
+                # Stopped on purpose: the auto mode must not start it again
+                self._auto_started[port] = float("inf")
+            elif not payload.get("auto"):
+                self._auto_started.pop(port, None)
+            entry: Dict[str, Any] = {
+                "ok": True,
+                "action": outcome.get("action"),
+                "pid": outcome.get("pid"),
+                "udids": udids,
+            }
+            if op == "restart" and connected:
+                entry["reconnected"] = self._connect_specs(
+                    [spec for spec in self.rack.devices if spec.udid in connected]
+                )
+            return port, entry
+
+        results = self._parallel(one, ports)
+        self._expire_health()
+        ok = [port for port, entry in results.items() if entry["ok"]]
+        failed = {port: entry for port, entry in results.items() if not entry["ok"]}
+        verb = {"start": "start", "restart": "restart", "stop": "stop"}.get(op, op)
+        message = f"Appium {verb}: {len(ok)}/{len(ports)} port ok"
+        if failed:
+            message += " · gagal: " + "; ".join(
+                f"{port} ({_short_error(entry['error'])})" for port, entry in failed.items()
+            )
+        return {
+            "ok": len(ok),
+            "failed": len(failed),
+            "ports": {str(port): entry for port, entry in results.items()},
+        }, message
+
+    def _parallel(self, func: Callable[[int], Tuple[int, Dict[str, Any]]], items: Sequence[int]) -> Dict[int, Dict[str, Any]]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        if not items:
+            return {}
+        with ThreadPoolExecutor(max_workers=min(APPIUM_PARALLEL, len(items))) as pool:
+            return dict(pool.map(func, items))
+
+    def _connect_specs(self, specs: Sequence[DeviceSpec]) -> List[str]:
+        if not specs:
+            return []
+        subset = Rack(
+            name=f"{self.rack.name}-subset", devices=list(specs), host=self.rack.host
+        )
+        try:
+            return list(self.bot.connect_devices(subset, continue_on_error=True))
+        except Exception:
+            logging.getLogger(LOGGER_NAME).warning(
+                "Reconnect after Appium change failed", exc_info=True
+            )
+            return []
+
+    def _expire_health(self) -> None:
+        with self._health_lock:
+            self._health = dict(self._health, at=-DEVICE_HEALTH_TTL)
+
+    def set_auto_devices(self, enabled: Any) -> Dict[str, Any]:
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be true or false")
+        self._auto_devices = enabled
+        self._persist_state()
+        logging.getLogger(LOGGER_NAME).info(
+            "Automatic device detection %s", "on" if enabled else "off"
+        )
+        return {"auto_devices": enabled}
+
+    def add_devices(self, serials: Iterable[str]) -> List[DeviceSpec]:
+        """Append phones to the rack (next free slot and port) and save it.
+
+        Unlike :meth:`save_config` this never touches the phones that are
+        already connected: existing slots, ports and sessions stay as they are.
+        """
+        with self._lock:
+            known = {spec.udid for spec in self.rack.devices}
+            fresh = [s for s in dict.fromkeys(str(x).strip() for x in serials) if s and s not in known]
+            if not fresh:
+                return []
+            if len(self.rack.devices) + len(fresh) > MAX_RACK_DEVICES:
+                raise ValueError(f"maksimal {MAX_RACK_DEVICES} device per rack")
+            ports = {int(spec.appium_port) for spec in self.rack.devices}
+            slots = {
+                str(spec.connect_options.get("device_name") or spec.udid)
+                for spec in self.rack.devices
+            }
+            added: List[DeviceSpec] = []
+            for serial in fresh:
+                port = self._next_free_port(ports)
+                ports.add(port)
+                number = 1
+                while f"slot-{number:02d}" in slots:
+                    number += 1
+                slot = f"slot-{number:02d}"
+                slots.add(slot)
+                added.append(DeviceSpec(udid=serial, appium_port=port, connect_options={"device_name": slot}))
+            rack = Rack(name=self.rack.name, devices=list(self.rack.devices) + added, host=self.rack.host)
+            self._write_manifest(rack)
+            self.rack = rack
+        logging.getLogger(LOGGER_NAME).info(
+            "Added %s to the rack", ", ".join(f"{s.udid} ({s.connect_options['device_name']}, port {s.appium_port})" for s in added)
+        )
+        return added
+
+    def _next_free_port(self, used: set) -> int:
+        port = max(used) + 1 if used else 4723
+        while port in used or (
+            self.appium is not None
+            and self.appium.listening(port)
+            and not self.appium.ready(port)
+        ):  # taken by something that is not an Appium server
+            port += 1
+        return port
+
+    def _write_manifest(self, rack: Rack) -> None:
+        if self._manifest_path is None:
+            return
+        existing: Dict[str, Any] = {}
+        try:
+            if self._manifest_path.exists():
+                loaded = json.loads(self._manifest_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, Mapping):
+                    existing = dict(loaded)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Manifest lama tidak bisa dibaca: {exc}") from exc
+        devices = []
+        for spec in rack.devices:
+            entry: Dict[str, Any] = {
+                "udid": spec.udid,
+                "appium_port": spec.appium_port,
+                "device_name": spec.connect_options.get("device_name") or spec.udid,
+            }
+            entry.update({k: v for k, v in spec.connect_options.items() if k != "device_name"})
+            devices.append(entry)
+        existing["rack"] = rack.name
+        if rack.host:
+            existing["host"] = rack.host
+        existing["devices"] = devices
+        path = self._manifest_path
+        temporary = path.with_name(path.name + ".tmp")
+        try:
+            temporary.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(temporary, path)
+        except OSError as exc:
+            raise ValueError(f"Manifest tidak bisa disimpan: {exc}") from exc
+        finally:
+            if temporary.exists():
+                temporary.unlink(missing_ok=True)
+
+    def submit_auto_add(self, serials: Iterable[str]) -> Dict[str, Any]:
+        serials = sorted({str(s) for s in serials})
+        return self._submit(
+            "auto_add",
+            {"serials": serials},
+            f"Tambah otomatis {len(serials)} HP: {', '.join(serials[:3])}"
+            + ("…" if len(serials) > 3 else ""),
+        )
+
+    def _do_auto_add(self, payload: Dict[str, Any]) -> Any:
+        serials = list(payload.get("serials") or [])
+        try:
+            added = self.add_devices(serials)
+            ports: Dict[int, Dict[str, Any]] = {}
+            if self.appium is not None and added:
+                manager = self.appium
+
+                def start(port: int) -> Tuple[int, Dict[str, Any]]:
+                    try:
+                        outcome = manager.start(port)
+                    except (AppiumManagerError, ValueError, OSError) as exc:
+                        return port, {"ok": False, "error": str(exc)}
+                    return port, {"ok": True, "action": outcome.get("action")}
+
+                ports = self._parallel(start, sorted({int(s.appium_port) for s in added}))
+            ready = [s for s in added if ports.get(int(s.appium_port), {"ok": True})["ok"]]
+            connected = self._connect_specs(ready)
+        finally:
+            self._auto_busy.difference_update(serials)
+        self._expire_health()
+        failed = [s.udid for s in added if s.udid not in connected]
+        result = {
+            "ok": len(connected),
+            "failed": len(failed),
+            "added": [
+                {"udid": s.udid, "slot": s.connect_options.get("device_name"), "appium_port": s.appium_port}
+                for s in added
+            ],
+            "connected": connected,
+            "appium": {str(port): entry for port, entry in ports.items()},
+        }
+        message = f"{len(added)} HP ditambahkan, {len(connected)} tersambung"
+        if failed:
+            errors = [
+                f"{port} ({_short_error(entry.get('error'))})"
+                for port, entry in ports.items() if not entry["ok"]
+            ]
+            message += f" · belum tersambung: {', '.join(failed)}"
+            if errors:
+                message += " · Appium gagal: " + "; ".join(errors)
+        return result, message
+
+    def _auto_manage(self, health: Dict[str, Any]) -> None:
+        """React to the latest ADB/Appium probe when the auto mode is on."""
+        if not self._auto_devices or self.appium is None or self._closed:
+            return
+        adb_states = health.get("adb")
+        if adb_states is None:
+            return
+        rack_udids = {spec.udid for spec in self.rack.devices}
+        new = sorted(
+            serial
+            for serial, state in adb_states.items()
+            if state == "device" and serial not in rack_udids and serial not in self._auto_busy
+        )
+        if new:
+            self._auto_busy.update(new)
+            try:
+                self.submit_auto_add(new)
+            except Exception:
+                self._auto_busy.difference_update(new)
+                raise
+        now = time.monotonic()
+        appium = health.get("appium") or {}
+        dead = sorted(
+            {
+                int(spec.appium_port)
+                for spec in self.rack.devices
+                if adb_states.get(spec.udid) == "device"
+                and appium.get(int(spec.appium_port)) is False
+                and now - self._auto_started.get(int(spec.appium_port), -1e9) > APPIUM_AUTO_COOLDOWN
+            }
+        )
+        if dead:
+            for port in dead:
+                self._auto_started[port] = now
+            self._submit(
+                "appium",
+                {"op": "start", "ports": dead, "auto": True},
+                f"Start Appium otomatis ({', '.join(map(str, dead))})",
+            )
+
     def _device_health(self) -> Dict[str, Any]:
         """Last ADB/Appium probe; a stale one is refreshed in the background.
 
@@ -3493,6 +4193,12 @@ class DashboardState:
             health = {"at": time.monotonic(), "adb": adb_states, "appium": appium}
             with self._health_lock:
                 self._health = health
+            try:
+                self._auto_manage(health)
+            except Exception:
+                logging.getLogger(LOGGER_NAME).warning(
+                    "Automatic device handling failed", exc_info=True
+                )
             return health
         finally:
             with self._health_lock:
@@ -3667,6 +4373,11 @@ class DashboardState:
                     "appium": health.get("appium", {}).get(int(spec.appium_port)),
                     "account": accounts.get(spec.udid),
                     "app_accounts": app_accounts.get(spec.udid, {}),
+                    "appium_error": (
+                        self.appium.errors.get(int(spec.appium_port))
+                        if self.appium is not None
+                        else None
+                    ),
                     "reconnected_at": restored,
                 }
             )
@@ -3676,6 +4387,13 @@ class DashboardState:
             for serial, state in (adb_states or {}).items()
             if state == "device" and serial not in rack_udids
         )
+        # Phones on USB that adb cannot use yet (e.g. "unauthorized": the
+        # "Allow USB debugging?" prompt has not been accepted on the phone)
+        adb_problems = [
+            {"udid": serial, "state": state}
+            for serial, state in sorted((adb_states or {}).items())
+            if state != "device"
+        ]
 
         with self._lock:
             recent = list(self._jobs.values())[-10:]
@@ -3739,6 +4457,13 @@ class DashboardState:
                 for adapter in self._platforms.values()
             ],
             "new_devices": new_devices,
+            "adb_problems": adb_problems,
+            "appium_manager": {
+                "managed": self.appium is not None,
+                "available": bool(self.appium is not None and self.appium.available()),
+                "auto_devices": self._auto_devices,
+                "adding": sorted(self._auto_busy),
+            },
             "adb_ok": adb_states is not None,
             "default_platform": self._default_platform,
             "ai_text": {
@@ -4316,6 +5041,24 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 job = self.server.state.submit_connect(udids)
             elif parsed.path == "/api/disconnect":
                 job = self.server.state.submit_disconnect()
+            elif parsed.path == "/api/apps/open":
+                job = self.server.state.submit_open_app(
+                    payload.get("platform"), payload.get("target", "all")
+                )
+            elif parsed.path == "/api/apps/close-all":
+                job = self.server.state.submit_close_all(
+                    payload.get("target", "all"), str(payload.get("scope") or "all")
+                )
+            elif parsed.path == "/api/appium":
+                job = self.server.state.submit_appium(
+                    str(payload.get("op") or ""), payload.get("target", "all")
+                )
+            elif parsed.path == "/api/devices/auto":
+                self._send_json(
+                    self.server.state.set_auto_devices(payload.get("enabled")),
+                    HTTPStatus.OK,
+                )
+                return
             elif parsed.path == "/api/apps/close":
                 job = self.server.state.submit_close_apps(
                     target=payload.get("target", "all"),
@@ -4828,6 +5571,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--workers", type=int, default=8, help="Parallel workers for batch jobs"
     )
     parser.add_argument(
+        "--no-auto-devices",
+        action="store_true",
+        help=(
+            "Do not add new USB phones to the rack, start their Appium server "
+            "and connect them automatically (can be switched in the UI)"
+        ),
+    )
+    parser.add_argument(
         "--stream-interval",
         type=float,
         default=None,
@@ -5072,6 +5823,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         stream_quality=args.stream_quality,
         mjpeg_url=args.mjpeg_url,
         mjpeg_token=args.mjpeg_token,
+        auto_devices=not args.no_auto_devices,
     )
 
     try:

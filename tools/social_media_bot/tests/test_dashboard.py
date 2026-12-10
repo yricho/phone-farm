@@ -545,7 +545,10 @@ class DashboardStateTests(unittest.TestCase):
         }
         with mock.patch.object(
             dashboard, "human_browse", return_value=stats
-        ) as browse:
+        ) as browse, mock.patch.object(
+            dashboard.DashboardState, "_open_platform_app",
+            return_value=("com.facebook.katana", True),
+        ):
             state = dashboard.DashboardState(
                 self.bot, self.rack, max_workers=1
             )
@@ -2889,6 +2892,422 @@ class DashboardAuthTests(unittest.TestCase):
                 dashboard.main(["--host", "0.0.0.0", "--port", "0"]),
                 2,
             )
+
+
+class FakeAppium:
+    """Stand-in for AppiumServerManager: remembers calls, never spawns."""
+
+    def __init__(self, fail=()):
+        self.calls = []
+        self.fail = set(fail)
+        self.errors = {}
+        self.busy_ports = set()  # held by something that is not Appium
+
+    def available(self):
+        return True
+
+    def listening(self, port, timeout=0.3):
+        return port in self.busy_ports
+
+    def ready(self, port, timeout=2.0):
+        return False
+
+    def _do(self, op, port):
+        self.calls.append((op, port))
+        if port in self.fail:
+            self.errors[port] = f"Appium port {port} berhenti: boom"
+            raise dashboard.AppiumManagerError(self.errors[port])
+        return {"action": {"start": "started", "restart": "restarted", "stop": "stopped"}[op], "pid": 1}
+
+    def start(self, port, **kwargs):
+        return self._do("start", port)
+
+    def restart(self, port, **kwargs):
+        return self._do("restart", port)
+
+    def stop(self, port, **kwargs):
+        return self._do("stop", port)
+
+
+class DisconnectingBot(FakeBot):
+    def __init__(self, rack=None):
+        super().__init__(rack)
+        self.disconnected = []
+
+    def disconnect_device(self, udid, *, ignore_missing=False):
+        self.disconnected.append(udid)
+        return self._connections.pop(udid, None) is not None
+
+
+class AppiumAndAutoDeviceTests(unittest.TestCase):
+    """Start/restart Appium from the dashboard and automatic phone detection."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.manifest = Path(self.tmp.name) / "rack.json"
+        self.manifest.write_text(json.dumps({
+            "rack": "rack-t", "host": "127.0.0.1", "note": "kept",
+            "devices": [
+                {"udid": "d0", "appium_port": 4723, "device_name": "slot-01"},
+                {"udid": "d1", "appium_port": 4724, "device_name": "slot-02"},
+            ],
+        }))
+        self.rack = load_rack(self.manifest)
+        self.bot = DisconnectingBot(self.rack)
+        self.appium = FakeAppium()
+
+    def make_state(self, **kwargs):
+        state = dashboard.DashboardState(
+            self.bot, self.rack, manifest_path=self.manifest,
+            appium_manager=self.appium, **kwargs,
+        )
+        self.addCleanup(state.shutdown)
+        return state
+
+    def test_restart_closes_the_session_first_and_reconnects(self):
+        state = self.make_state()
+        job = state.submit_appium("restart", "d1")
+        done = wait_job(state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertEqual(self.appium.calls, [("restart", 4724)])
+        self.assertEqual(self.bot.disconnected, ["d1"])
+        self.assertIn("d1", self.bot.device_ids)  # connected again
+        self.assertEqual(done["result"]["ports"]["4724"]["reconnected"], ["d1"])
+        self.assertIn("1/1 port ok", done["message"])
+
+    def test_start_all_reports_failing_ports(self):
+        self.appium.fail = {4724}
+        state = self.make_state()
+        done = wait_job(state, state.submit_appium("start")["id"])
+
+        self.assertEqual(done["status"], "succeeded")  # one of two came up
+        self.assertEqual(sorted(self.appium.calls), [("start", 4723), ("start", 4724)])
+        self.assertIn("gagal: 4724", done["message"])
+        device = {d["udid"]: d for d in state.status()["devices"]}["d1"]
+        self.assertIn("boom", device["appium_error"])
+
+    def test_remote_hosts_cannot_be_managed(self):
+        rack = make_rack(1)  # host 10.0.0.5
+        state = dashboard.DashboardState(FakeBot(rack), rack)
+        self.addCleanup(state.shutdown)
+        self.assertIsNone(state.appium)
+        with self.assertRaisesRegex(ValueError, "host lain"):
+            state.submit_appium("start")
+        self.assertFalse(state.status()["appium_manager"]["managed"])
+
+    def test_new_usb_phones_are_added_started_and_connected(self):
+        state = self.make_state(auto_devices=True)
+        self.appium.busy_ports = {4726}  # e.g. another program: skipped
+        health = {
+            "at": 0, "appium": {4723: True, 4724: True},
+            "adb": {"d0": "device", "d1": "device", "NEW1": "device",
+                    "NEW2": "device", "BAD": "unauthorized"},
+        }
+        state._auto_manage(health)
+        state._auto_manage(health)  # still queued: not submitted twice
+        jobs = [j for j in state.status()["jobs"] if j["type"] == "auto_add"]
+        self.assertEqual(len(jobs), 1)
+        done = wait_job(state, jobs[0]["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        added = {d["udid"]: d for d in done["result"]["added"]}
+        self.assertEqual(added["NEW1"], {"udid": "NEW1", "slot": "slot-03", "appium_port": 4725})
+        self.assertEqual(added["NEW2"]["appium_port"], 4727)
+        self.assertEqual(sorted(self.appium.calls), [("start", 4725), ("start", 4727)])
+        self.assertIn("NEW1", self.bot.device_ids)
+        self.assertNotIn("BAD", [s.udid for s in state.rack.devices])
+
+        saved = json.loads(self.manifest.read_text())
+        self.assertEqual(saved["note"], "kept")
+        self.assertEqual([d["udid"] for d in saved["devices"]], ["d0", "d1", "NEW1", "NEW2"])
+        self.assertEqual(saved["devices"][2]["device_name"], "slot-03")
+        with state._health_lock:  # what the status page reads
+            state._health = dict(health, at=time.monotonic())
+        status = state.status()
+        self.assertEqual(status["adb_problems"], [{"udid": "BAD", "state": "unauthorized"}])
+        self.assertEqual(status["appium_manager"]["adding"], [])
+
+    def test_dead_servers_of_attached_phones_are_started_once(self):
+        state = self.make_state(auto_devices=True)
+        health = {"at": 0, "adb": {"d0": "device", "d1": "device"},
+                  "appium": {4723: True, 4724: False}}
+        state._auto_manage(health)
+        state._auto_manage(health)  # cooldown: no second start
+        jobs = [j for j in state.status()["jobs"] if j["type"] == "appium"]
+        self.assertEqual(len(jobs), 1)
+        wait_job(state, jobs[0]["id"])
+        self.assertEqual(self.appium.calls, [("start", 4724)])
+
+    def test_a_server_stopped_on_purpose_stays_stopped(self):
+        state = self.make_state(auto_devices=True)
+        wait_job(state, state.submit_appium("stop", "d1")["id"])
+        state._auto_manage({"at": 0, "adb": {"d1": "device"}, "appium": {4724: False}})
+        self.assertFalse([j for j in state._jobs.values()
+                          if j["type"] == "appium" and j["payload"].get("auto")])
+
+        wait_job(state, state.submit_appium("start", "d1")["id"])
+        self.assertNotIn(4724, state._auto_started)  # auto mode may help again
+
+    def test_auto_mode_is_off_by_default_and_the_toggle_persists(self):
+        state = self.make_state()
+        state._auto_manage({"at": 0, "adb": {"NEW": "device"}, "appium": {}})
+        self.assertEqual(state.status()["jobs"], [])
+
+        self.assertEqual(state.set_auto_devices(True), {"auto_devices": True})
+        with self.assertRaises(ValueError):
+            state.set_auto_devices("yes")
+        state.set_auto_devices(False)
+        restarted = self.make_state(auto_devices=True)
+        self.assertFalse(restarted.status()["appium_manager"]["auto_devices"])
+
+
+class AppDriver:
+    """Driver that knows which apps are installed and which one is in front."""
+
+    def __init__(self, installed=("com.facebook.katana",), opens=True):
+        self.installed = set(installed)
+        self.opens = opens
+        self.front = None
+        self.terminated = []
+        self.keys = []
+
+    def is_app_installed(self, package):
+        return package in self.installed
+
+    def query_app_state(self, package):
+        return 4 if self.front == package else 1
+
+    def activate_app(self, package):
+        if self.opens:
+            self.front = package
+
+    def execute_script(self, script, args=None):
+        raise RuntimeError("no deep links in this fake")
+
+    def terminate_app(self, package):
+        self.terminated.append(package)
+        return package in self.installed
+
+    def press_keycode(self, code):
+        self.keys.append(code)
+
+
+class OpenAndCloseAppsTests(unittest.TestCase):
+    def setUp(self):
+        self.rack = make_rack(2)
+        self.drivers = {"d0": AppDriver(), "d1": AppDriver(installed=())}
+        self.bot = FakeBot(self.rack, driver_factory=lambda udid: self.drivers[udid])
+        self.bot.run_on_devices = self._run
+        self.state = dashboard.DashboardState(self.bot, self.rack)
+        self.state.open_app_wait = 0.2
+        self.addCleanup(self.state.shutdown)
+
+    def _run(self, action, udids=None, *, max_workers=None, raise_on_error=False):
+        results = {}
+        for udid in udids or list(self.drivers):
+            try:
+                results[udid] = DeviceTaskResult(udid, result=action(self.drivers[udid], udid))
+            except Exception as exc:  # noqa: BLE001
+                results[udid] = DeviceTaskResult(udid, error=exc)
+        return results
+
+    def test_open_app_checks_install_and_foreground(self):
+        done = wait_job(self.state, self.state.submit_open_app("facebook")["id"], timeout=15)
+
+        self.assertEqual(done["result"]["devices"]["d0"]["result"]["foreground"], True)
+        self.assertIn("tidak terpasang", done["result"]["devices"]["d1"]["error"])
+        self.assertIn("Buka Facebook: 1 ok, 1 failed", done["message"])
+        self.assertEqual(self.drivers["d0"].front, "com.facebook.katana")
+
+    def test_open_app_reports_an_app_that_did_not_come_up(self):
+        self.drivers["d0"].opens = False
+        done = wait_job(
+            self.state, self.state.submit_open_app("facebook", ["d0"])["id"], timeout=15
+        )
+        self.assertEqual(done["status"], "failed")
+        self.assertIn("tidak tampil", done["result"]["devices"]["d0"]["error"])
+
+    def test_open_app_uses_a_regional_package(self):
+        self.drivers["d0"].installed = {"com.ss.android.ugc.trill"}
+        done = wait_job(
+            self.state, self.state.submit_open_app("tiktok", ["d0"])["id"], timeout=15
+        )
+        self.assertEqual(done["status"], "succeeded")
+        self.assertEqual(
+            done["result"]["devices"]["d0"]["result"]["package"], "com.ss.android.ugc.trill"
+        )
+
+    def test_open_app_validates_platform_and_targets(self):
+        with self.assertRaises(ValueError):
+            self.state.submit_open_app("myspace")
+        with self.assertRaises(ValueError):
+            self.state.submit_open_app("facebook", ["nope"])
+
+    def test_close_social_apps_uses_appium_on_every_phone(self):
+        done = wait_job(self.state, self.state.submit_close_all("all", "social")["id"])
+        self.assertEqual(done["status"], "succeeded")
+        self.assertIn("com.instagram.android", self.drivers["d0"].terminated)
+        self.assertIn("com.ss.android.ugc.trill", self.drivers["d0"].terminated)
+        self.assertEqual(done["result"]["devices"]["d0"]["result"]["method"], "appium")
+        with self.assertRaises(ValueError):
+            self.state.submit_close_all("all", "everything")
+
+    def test_close_all_uses_adb_for_phones_on_this_machine(self):
+        with self.state._health_lock:
+            self.state._health = {"at": time.monotonic(), "adb": {"d0": "device"}, "appium": {}}
+        with mock.patch.object(
+            dashboard, "close_all_apps", return_value={"closed": ["a", "b"], "kept": [], "method": "adb"}
+        ) as close_all:
+            done = wait_job(self.state, self.state.submit_close_all(["d0", "d1"], "all")["id"])
+
+        close_all.assert_called_once()
+        self.assertEqual(close_all.call_args.args, ("d0",))
+        self.assertIn("com.facebook.katana", close_all.call_args.kwargs["also"])
+        self.assertEqual(done["result"]["devices"]["d0"]["result"]["method"], "adb")
+        # d1 is not visible to adb here (remote): platform apps via Appium
+        self.assertEqual(done["result"]["devices"]["d1"]["result"]["method"], "appium")
+
+
+class HumanActivityPlatformTests(unittest.TestCase):
+    """Aktivitas manusia on Instagram/Threads/X/TikTok and the mixed mode."""
+
+    def setUp(self):
+        self.rack = make_rack(3)
+        self.drivers = {f"d{i}": AppDriver(installed=(
+            "com.facebook.katana", "com.instagram.android", "com.ss.android.ugc.trill",
+        )) for i in range(3)}
+        self.bot = FakeBot(self.rack, driver_factory=lambda udid: self.drivers[udid])
+        self.bot.run_on_devices = self._run
+        self.state = dashboard.DashboardState(self.bot, self.rack)
+        self.state.open_app_wait = 0.2
+        self.addCleanup(self.state.shutdown)
+        self.calls = []
+
+    def _run(self, action, udids=None, *, max_workers=None, raise_on_error=False):
+        results = {}
+        for udid in udids or list(self.drivers):
+            try:
+                results[udid] = DeviceTaskResult(udid, result=action(self.drivers[udid], udid))
+            except Exception as exc:  # noqa: BLE001
+                results[udid] = DeviceTaskResult(udid, error=exc)
+        return results
+
+    def _browse(self, driver, **kwargs):
+        self.calls.append((driver.front, kwargs))
+        return {"seconds": kwargs["seconds"], "scrolls": 3, "watches": 1, "backs": 0,
+                "cancelled": False}
+
+    def test_instagram_opens_the_app_and_uses_its_home_screen(self):
+        with mock.patch.object(dashboard, "human_browse", side_effect=self._browse):
+            done = wait_job(self.state, self.state.submit_human("d0", 5, platform="instagram")["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        front, kwargs = self.calls[0]
+        self.assertEqual(front, "com.instagram.android")  # opened before browsing
+        self.assertEqual(kwargs["root_activities"], ("InstagramMainActivity",))
+        self.assertEqual(kwargs["style"], "feed")
+        self.assertTrue(kwargs["go_home_after"])
+
+    def test_tiktok_watches_videos_in_the_regional_app(self):
+        with mock.patch.object(dashboard, "human_browse", side_effect=self._browse):
+            wait_job(self.state, self.state.submit_human("d0", 5, platform="tiktok")["id"])
+
+        front, kwargs = self.calls[0]
+        self.assertEqual(front, "com.ss.android.ugc.trill")
+        self.assertEqual(kwargs["package"], "com.ss.android.ugc.trill")
+        self.assertEqual(kwargs["style"], "video")
+
+    def test_missing_app_fails_instead_of_scrolling_another_screen(self):
+        with mock.patch.object(dashboard, "human_browse", side_effect=self._browse):
+            done = wait_job(self.state, self.state.submit_human("d0", 5, platform="x")["id"])
+        self.assertEqual(done["status"], "failed")
+        self.assertIn("tidak terpasang", done["message"])
+        self.assertEqual(self.calls, [])
+
+    def test_selected_phones_only(self):
+        with mock.patch.object(dashboard, "human_browse", side_effect=self._browse):
+            job = self.state.submit_human(["d0", "d2"], 5, platform="facebook")
+            done = wait_job(self.state, job["id"])
+        self.assertEqual(sorted(done["result"]["devices"]), ["d0", "d2"])
+        self.assertIn("2 HP", job["label"])
+
+    def test_mixed_mode_hops_between_installed_apps(self):
+        with mock.patch.object(dashboard, "human_browse", side_effect=self._browse), \
+                mock.patch.object(dashboard, "HUMAN_MIX_STRETCH", (60.0, 60.0)):
+            done = wait_job(
+                self.state, self.state.submit_human("d0", 5, platform="mix")["id"], timeout=10
+            )
+
+        self.assertEqual(done["status"], "succeeded")
+        opened = [front for front, _ in self.calls]
+        self.assertGreaterEqual(len(opened), 2)
+        self.assertTrue(set(opened) <= {
+            "com.facebook.katana", "com.instagram.android", "com.ss.android.ugc.trill"})
+        self.assertTrue(all(a != b for a, b in zip(opened, opened[1:])))  # never twice in a row
+        self.assertEqual([kw["go_home_after"] for _, kw in self.calls][-1], True)
+        apps = done["result"]["devices"]["d0"]["result"]["apps"]
+        self.assertAlmostEqual(sum(apps.values()), 300.0, delta=1)
+        self.assertIn("Campuran", done["label"])
+        with self.assertRaises(ValueError):
+            self.state.submit_human("d0", 5, platform="myspace")
+
+
+class CloseAllAppsAdbTests(unittest.TestCase):
+    PROBE = "\n".join([
+        "==PKG",
+        "package:com.google.android.apps.photos",
+        "package:com.instagram.android",
+        "package:io.appium.uiautomator2.server",
+        "package:com.gads.settings",
+        "package:com.not.running",
+        "==PS",
+        "com.google.android.apps.photos",
+        "com.instagram.android:mqtt",
+        "io.appium.uiautomator2.server",
+        "com.gads.settings",
+        "com.facebook.katana",
+        "com.sec.android.app.launcher",
+        "==IME",
+        "com.gads.settings/.GadsKeyboard",
+        "==HOME",
+        "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true",
+        "com.sec.android.app.launcher/.activities.LauncherActivity",
+        "==RECENT",
+        "realActivity={com.android.chrome/com.google.android.apps.chrome.Main",
+    ])
+
+    def test_running_user_apps_are_stopped_and_helpers_kept(self):
+        commands = []
+
+        def run(command, **kwargs):
+            commands.append(command[-1])
+            out = self.PROBE if command[-1].startswith("echo ==PKG") else ""
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+        result = dashboard.close_all_apps(
+            "PHONE", adb="adb", run=run, also=["com.facebook.katana", "com.twitter.android"]
+        )
+
+        # Facebook is a system app on Samsung: found through "also"
+        self.assertEqual(
+            result["closed"],
+            ["com.facebook.katana", "com.google.android.apps.photos", "com.instagram.android"],
+        )
+        self.assertEqual(result["kept"], ["com.gads.settings", "io.appium.uiautomator2.server"])
+        self.assertIn("am force-stop com.facebook.katana", commands[1])
+        self.assertNotIn("uiautomator2", commands[1])
+        self.assertNotIn("launcher", commands[1])
+        self.assertNotIn("chrome", commands[1])  # in Recents but not running
+        self.assertEqual(commands[-1], "input keyevent 3")
+
+    def test_adb_errors_are_reported(self):
+        def run(command, **kwargs):
+            return SimpleNamespace(returncode=1, stdout="", stderr="error: device offline")
+
+        with self.assertRaisesRegex(RuntimeError, "device offline"):
+            dashboard.close_all_apps("PHONE", run=run)
 
 
 if __name__ == "__main__":

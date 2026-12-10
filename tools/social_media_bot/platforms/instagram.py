@@ -93,6 +93,8 @@ class InstagramPlatform(PlatformAdapter):
             "Instagram hanya mendukung follow & comment; posting butuh media "
             "sehingga tidak tersedia lewat teks saja."
         ),
+        # ...mainactivity.InstagramMainActivity (checked on a phone)
+        main_activities=("InstagramMainActivity",),
     )
 
     #: Best effort: the Instagram app handles its own web home link.

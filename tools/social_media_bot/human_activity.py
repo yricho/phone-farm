@@ -38,18 +38,34 @@ _STEPS: Tuple[Tuple[str, float], ...] = (
     ("back", 0.10),
 )
 
+#: Full-screen video apps (TikTok, Reels): one swipe = next video, and people
+#: mostly watch; going back up or pressing Back is rare.
+_VIDEO_STEPS: Tuple[Tuple[str, float], ...] = (
+    ("scroll", 0.55),
+    ("watch", 0.37),
+    ("scroll_back", 0.05),
+    ("back", 0.03),
+)
+
+#: Seconds spent per step, by browsing style: (after a scroll, a watch, after Back).
+_PACING: Dict[str, Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = {
+    "feed": ((1.5, 6.5), (6.0, 18.0), (1.0, 3.5)),
+    "video": ((4.0, 14.0), (8.0, 28.0), (1.0, 3.0)),
+}
+STYLES = tuple(_PACING)
+
 Cancellable = Optional[Callable[[], bool]]
 
 
-def _pick_step(rng: random.Random) -> str:
-    total = sum(weight for _, weight in _STEPS)
+def _pick_step(rng: random.Random, steps: Sequence[Tuple[str, float]] = _STEPS) -> str:
+    total = sum(weight for _, weight in steps)
     point = rng.uniform(0, total)
     upto = 0.0
-    for name, weight in _STEPS:
+    for name, weight in steps:
         upto += weight
         if point <= upto:
             return name
-    return _STEPS[0][0]
+    return steps[0][0]
 
 
 def _window_size(driver: Any) -> Tuple[int, int]:
@@ -204,6 +220,8 @@ def human_browse(
     should_stop: Cancellable = None,
     rng: Optional[random.Random] = None,
     logger: Optional[logging.Logger] = None,
+    style: str = "feed",
+    go_home_after: bool = True,
 ) -> Dict[str, Any]:
     """Scroll, watch and occasionally go Back for *seconds* of wall-clock time.
 
@@ -218,12 +236,20 @@ def human_browse(
             ``True`` ends the session early (dashboard cancel button).
         rng: Optional ``random.Random`` for deterministic tests.
         logger: Optional logger.
+        style: ``"feed"`` (Facebook, Instagram, Threads, X: scroll and read)
+            or ``"video"`` (TikTok: swipe to the next video, watch longer).
+        go_home_after: Press HOME at the end (off between the apps of a
+            mixed session, which opens the next app itself).
 
     Returns:
         ``{"seconds", "scrolls", "watches", "backs", "cancelled"}`` describing
         what happened, so the job message can report it.
     """
 
+    if style not in _PACING:
+        raise ValueError(f"style must be one of {', '.join(STYLES)}")
+    steps = _VIDEO_STEPS if style == "video" else _STEPS
+    after_scroll, watch_for, after_back = _PACING[style]
     rng = rng or random.Random()
     log = logger or logging.getLogger(__name__)
     total = max(1.0, float(seconds))
@@ -241,13 +267,13 @@ def human_browse(
     def remaining() -> float:
         return max(0.0, deadline - time.monotonic())
 
-    log.info("human activity: browsing for %.0fs", total)
+    log.info("human activity: browsing for %.0fs (%s)", total, style)
     try:
         while time.monotonic() < deadline:
             if should_stop is not None and should_stop():
                 stats["cancelled"] = True
                 break
-            step = _pick_step(rng)
+            step = _pick_step(rng, steps)
             if step in {"scroll", "scroll_back"}:
                 _swipe(
                     driver,
@@ -260,14 +286,14 @@ def human_browse(
                 stats["scrolls"] += 1
                 # Reading/seeing the post before scrolling again.
                 if not _sleep_unless_stopped(
-                    min(rng.uniform(1.5, 6.5), remaining()), should_stop
+                    min(rng.uniform(*after_scroll), remaining()), should_stop
                 ):
                     stats["cancelled"] = True
                     break
             elif step == "watch":
                 stats["watches"] += 1
                 if not _sleep_unless_stopped(
-                    min(rng.uniform(6.0, 18.0), remaining()), should_stop
+                    min(rng.uniform(*watch_for), remaining()), should_stop
                 ):
                     stats["cancelled"] = True
                     break
@@ -287,7 +313,7 @@ def human_browse(
                     _press_back(driver, package, log)
                     stats["backs"] += 1
                 if not _sleep_unless_stopped(
-                    min(rng.uniform(1.0, 3.5), remaining()), should_stop
+                    min(rng.uniform(*after_back), remaining()), should_stop
                 ):
                     stats["cancelled"] = True
                     break
@@ -295,7 +321,8 @@ def human_browse(
     finally:
         # Always leave the phone on its home screen, even after an error
         # or a cancel, so the next job does not start inside the app.
-        _go_home(driver, log)
+        if go_home_after or stats["cancelled"]:
+            _go_home(driver, log)
 
     stats["seconds"] = round(time.monotonic() - started, 1)
     log.info(

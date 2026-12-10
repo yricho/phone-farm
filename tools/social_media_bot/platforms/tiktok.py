@@ -39,7 +39,14 @@ class TikTokPlatform(PlatformAdapter):
             "TikTok hanya mendukung follow & comment; posting butuh video. "
             "Untuk region tertentu package bisa com.ss.android.ugc.trill."
         ),
+        main_activities=("MainActivity", "SplashActivity"),
     )
+
+    #: Full-screen videos: swipe to the next one and watch longer.
+    browse_style = "video"
+
+    #: TikTok in South-East Asia (e.g. Indonesia) ships as "trill".
+    alt_packages = ("com.ss.android.ugc.trill",)
 
     #: Best effort: the TikTok app handles its own web home link.
     home_links = ("https://www.tiktok.com/foryou",)

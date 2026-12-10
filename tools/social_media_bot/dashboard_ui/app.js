@@ -99,10 +99,23 @@
     onlineCount: $("online-count"),
     onlineMeter: $("online-meter"),
     healthLine: $("health-line"),
+    appiumTools: $("appium-tools"),
+    appiumStart: $("appium-start"),
+    appiumRestart: $("appium-restart"),
+    autoDevices: $("auto-devices"),
+    liveAppium: $("live-appium"),
+    appsButton: $("apps-button"),
+    appsMenu: $("apps-menu"),
+    appsTarget: $("apps-target"),
+    appsOpen: $("apps-open"),
+    appsCloseSocial: $("apps-close-social"),
+    appsCloseAll: $("apps-close-all"),
     navActivityCount: $("nav-activity-count"),
     jobs: $("jobs"),
     log: $("log"),
     humanMinutes: $("human-minutes"),
+    humanPlatform: $("human-platform"),
+    humanNote: $("human-note"),
     humanStart: $("human-start"),
     limits: $("limits"),
     limitsReset: $("limits-reset"),
@@ -383,7 +396,21 @@
       flags.push(chip(ADB_LABELS[device.adb] || `ADB: ${device.adb}`, "alert", "warn"));
     }
     if (device.appium === false) {
-      flags.push(chip(`Appium :${device.appium_port} mati`, "x-circle", "bad"));
+      const managed = state.status && state.status.appium_manager && state.status.appium_manager.managed;
+      const flag = chip(`Appium :${device.appium_port} mati${managed ? " · nyalakan" : ""}`, "x-circle", "bad");
+      if (device.appium_error) flag.title = device.appium_error;
+      if (managed) {
+        flag.classList.add("clickable");
+        flag.addEventListener("click", (event) => {
+          event.stopPropagation();
+          appium("start", device.udid);
+        });
+      }
+      flags.push(flag);
+    } else if (device.appium_error) {
+      const flag = chip("Appium sempat gagal", "alert", "warn");
+      flag.title = device.appium_error;
+      flags.push(flag);
     }
     container.replaceChildren(...flags);
     container.hidden = flags.length === 0;
@@ -574,6 +601,140 @@
     els.healthLine.title = "ADB: HP yang terlihat lewat USB. Appium: port server yang menjawab.";
   }
 
+  // ------------------------------------------------------------- appium
+
+  function renderAppiumTools(status) {
+    const info = status.appium_manager || {};
+    els.appiumTools.hidden = !info.managed;
+    if (!info.managed) return;
+    const missing = !info.available;
+    for (const btn of [els.appiumStart, els.appiumRestart]) {
+      btn.disabled = missing || devices().length === 0;
+    }
+    els.appiumStart.title = missing
+      ? "appium tidak ditemukan di PATH. Install: npm install -g appium"
+      : "Nyalakan server Appium yang mati (yang sudah jalan dibiarkan)";
+    if (document.activeElement !== els.autoDevices) els.autoDevices.checked = Boolean(info.auto_devices);
+  }
+
+  async function appium(op, target = "all") {
+    const where = target === "all" ? "semua HP" : slotName(deviceByUdid(target) || { udid: target });
+    try {
+      await post("/api/appium", { op, target });
+      const verb = { start: "Menyalakan", restart: "Me-restart", stop: "Mematikan" }[op];
+      toast(`${verb} Appium · ${where}`, "info");
+      setTimeout(refreshStatus, 400);
+    } catch (error) {
+      toast(error.message, "bad");
+    }
+  }
+
+  async function restartAppium(target = "all") {
+    const connected = target === "all"
+      ? onlineDevices().length
+      : (deviceByUdid(target) || {}).connected ? 1 : 0;
+    const ok = await confirmDialog({
+      title: target === "all" ? "Restart semua server Appium?" : "Restart Appium HP ini?",
+      body: [
+        target === "all"
+          ? `${new Set(devices().map((d) => d.appium_port)).size} server dimatikan lalu dinyalakan lagi (4 sekaligus).`
+          : "Server Appium HP ini dimatikan lalu dinyalakan lagi.",
+        connected
+          ? `${connected} HP yang tersambung diputus sebentar dan disambungkan lagi. Job yang sedang berjalan di HP itu bisa gagal.`
+          : "Tidak ada HP tersambung yang terpengaruh.",
+      ],
+      confirmLabel: "Restart",
+      iconName: "refresh",
+    });
+    if (ok) appium("restart", target);
+  }
+
+  async function toggleAutoDevices() {
+    const enabled = els.autoDevices.checked;
+    try {
+      await post("/api/devices/auto", { enabled });
+      toast(enabled ? "Deteksi HP otomatis aktif" : "Deteksi HP otomatis dimatikan", "info");
+      refreshStatus();
+    } catch (error) {
+      els.autoDevices.checked = !enabled;
+      toast(error.message, "bad");
+    }
+  }
+
+  // --------------------------------------------------------------- apps menu
+
+  // Selected tiles if any, else every connected phone.
+  function appTarget() {
+    const chosen = selectedUdids();
+    if (chosen.length) return { target: chosen, count: chosen.length, label: `${chosen.length} HP dipilih` };
+    const count = onlineDevices().length;
+    return { target: "all", count, label: `semua HP online (${count})` };
+  }
+
+  function renderAppsMenu() {
+    const { count, label } = appTarget();
+    els.appsTarget.textContent = count ? `Untuk ${label}` : "Belum ada HP tersambung";
+    els.appsOpen.replaceChildren();
+    for (const platform of state.platforms) {
+      const item = button(platform.label, null, "menu-chip");
+      item.setAttribute("role", "menuitem");
+      item.disabled = !count;
+      item.addEventListener("click", () => {
+        closeAppsMenu();
+        appsJob("/api/apps/open", { platform: platform.key }, `Membuka ${platform.label}`);
+      });
+      els.appsOpen.append(item);
+    }
+    els.appsCloseSocial.disabled = !count;
+    els.appsCloseAll.disabled = !count;
+  }
+
+  function toggleAppsMenu(event) {
+    event.stopPropagation();
+    if (els.appsMenu.hidden) {
+      renderAppsMenu();
+      els.appsMenu.hidden = false;
+      els.appsButton.setAttribute("aria-expanded", "true");
+    } else {
+      closeAppsMenu();
+    }
+  }
+
+  function closeAppsMenu() {
+    els.appsMenu.hidden = true;
+    els.appsButton.setAttribute("aria-expanded", "false");
+  }
+
+  async function appsJob(path, body, message) {
+    const { target, label } = appTarget();
+    try {
+      await post(path, { ...body, target });
+      toast(`${message} · ${label}`, "info");
+      setTimeout(refreshStatus, 400);
+    } catch (error) {
+      toast(error.message, "bad");
+    }
+  }
+
+  async function closeAllApps(scope) {
+    closeAppsMenu();
+    const { count, label } = appTarget();
+    if (scope === "all") {
+      const ok = await confirmDialog({
+        title: "Tutup semua aplikasi?",
+        body: [
+          `Semua aplikasi yang sedang berjalan di ${label} dihentikan paksa, lalu HP kembali ke layar utama.`,
+          "Keyboard, launcher, dan layanan Appium tidak ikut ditutup. Job yang sedang berjalan di HP itu bisa gagal.",
+        ],
+        confirmLabel: `Tutup di ${count} HP`,
+        danger: true,
+        iconName: "power",
+      });
+      if (!ok) return;
+    }
+    appsJob("/api/apps/close-all", { scope }, scope === "all" ? "Menutup semua aplikasi" : "Menutup aplikasi sosmed");
+  }
+
   async function refreshStatus() {
     try {
       const status = await api("/api/status");
@@ -586,6 +747,7 @@
       renderSelection();
       renderJobs(status.jobs || []);
       renderNewDevices(status);
+      renderAppiumTools(status);
       renderAccountList();
       els.connectAll.disabled = devices().length > 0 && devices().every((d) => d.connected);
     } catch (error) {
@@ -629,13 +791,60 @@
 
   // ----------------------------------------------------- new ADB devices
 
+  // What to do about a phone adb sees but cannot use yet.
+  const ADB_PROBLEM_HELP = {
+    unauthorized: "Buka layar HP dan ketuk Izinkan pada \"Izinkan USB debugging?\" (centang Selalu izinkan dari komputer ini).",
+    offline: "Cabut lalu colok lagi kabelnya; kalau tetap offline, jalankan adb kill-server.",
+    "no permissions": "Izin USB di komputer ini kurang (Linux: aturan udev).",
+  };
+
   function renderNewDevices(status) {
-    const serials = (status.new_devices || []).filter((s) => !state.dismissed.has(s));
-    const key = serials.join(",");
+    const info = status.appium_manager || {};
+    const auto = Boolean(info.auto_devices);
+    const adding = new Set(info.adding || []);
+    const serials = (status.new_devices || []).filter((s) => auto || !state.dismissed.has(s));
+    const problems = (status.adb_problems || []).filter((p) => !state.dismissed.has(`${p.udid}|${p.state}`));
+    const key = JSON.stringify([auto, serials, [...adding], problems]);
     if (els.deviceBanner.dataset.key === key && !state.rackBusy) return;
     els.deviceBanner.dataset.key = key;
     els.deviceBanner.replaceChildren();
-    els.deviceBanner.hidden = serials.length === 0;
+    els.deviceBanner.hidden = serials.length === 0 && problems.length === 0;
+    for (const problem of problems) {
+      const row = el("div", "notice-row");
+      const text = el("div", "notice-text");
+      text.append(
+        el("strong", null, `HP ${ADB_LABELS[problem.state] || `ADB: ${problem.state}`}`),
+        el("span", "mono", problem.udid),
+        el("small", null, ADB_PROBLEM_HELP[problem.state] || "HP terlihat di USB tetapi belum bisa dipakai."),
+      );
+      const ignore = button("Abaikan", "x", "btn small ghost");
+      ignore.addEventListener("click", () => {
+        state.dismissed.add(`${problem.udid}|${problem.state}`);
+        localStorage.setItem("pf-dismissed-serials", JSON.stringify([...state.dismissed]));
+        els.deviceBanner.dataset.key = "";
+        renderNewDevices(state.status);
+      });
+      const icn = el("span", "panel-icon warn");
+      icn.append(icon("alert"));
+      row.append(icn, text, ignore);
+      els.deviceBanner.append(row);
+    }
+    if (auto) {
+      if (serials.length) {
+        const row = el("div", "notice-row");
+        const text = el("div", "notice-text");
+        text.append(
+          el("strong", null, `${serials.length} HP baru · ditambahkan otomatis`),
+          el("span", "mono", serials.join("  ")),
+          el("small", null, "Slot dan port berikutnya dipakai, Appium dinyalakan, lalu HP disambungkan."),
+        );
+        const icn = el("span", "panel-icon spin");
+        icn.append(icon("loader"));
+        row.append(icn, text);
+        els.deviceBanner.append(row);
+      }
+      return;
+    }
     for (const serial of serials) {
       const row = el("div", "notice-row");
       const text = el("div", "notice-text");
@@ -825,7 +1034,31 @@
     renderTargetNote();
   }
 
+  const HUMAN_NOTES = {
+    mix: "Pindah-pindah acak antar aplikasi yang terpasang, 1–3 menit per aplikasi.",
+    tiktok: "Geser ke video berikutnya dan tonton lebih lama, seperti di For You.",
+  };
+
+  function renderHumanPlatforms(platforms) {
+    const previous = els.humanPlatform.value || localStorage.getItem("pf-human-platform") || "mix";
+    const mix = els.humanPlatform.querySelector('option[value="mix"]');
+    els.humanPlatform.replaceChildren(mix);
+    for (const platform of platforms) {
+      const option = el("option", null, platform.label);
+      option.value = platform.key;
+      els.humanPlatform.append(option);
+    }
+    els.humanPlatform.value = [...els.humanPlatform.options].some((o) => o.value === previous) ? previous : "mix";
+    renderHumanNote();
+  }
+
+  function renderHumanNote() {
+    const key = els.humanPlatform.value;
+    els.humanNote.textContent = HUMAN_NOTES[key] || "Scroll beranda, berhenti membaca sebentar, kadang tekan Back.";
+  }
+
   function renderPlatforms(platforms, defaultKey) {
+    renderHumanPlatforms(platforms);
     state.platforms = platforms;
     const previous = els.platform.value;
     els.platform.replaceChildren();
@@ -1378,9 +1611,12 @@
 
   async function startHuman() {
     const plan = targetPlan();
-    const target = plan.udids.length === 1 ? plan.udids[0] : "all";
+    // "all", or exactly the phones chosen in the grid
+    const target = plan.udids[0] === "all" ? "all" : plan.udids;
+    const platform = els.humanPlatform.value;
+    localStorage.setItem("pf-human-platform", platform);
     try {
-      const job = await post("/api/human", { target, minutes: Number(els.humanMinutes.value) });
+      const job = await post("/api/human", { target, platform, minutes: Number(els.humanMinutes.value) });
       toast(`${job.label} dimulai`, "ok");
       await refreshStatus();
     } catch (error) {
@@ -1463,7 +1699,8 @@
   });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
-    if (!els.confirmModal.hidden) closeConfirm(false);
+    if (!els.appsMenu.hidden) closeAppsMenu();
+    else if (!els.confirmModal.hidden) closeConfirm(false);
     else if (!els.liveModal.hidden) closeLive();
     else if (!els.drawer.hidden) els.drawer.hidden = true;
   });
@@ -1484,8 +1721,23 @@
   els.form.addEventListener("submit", submitAction);
   els.connectAll.addEventListener("click", () => connectDevices(null, els.connectAll));
   els.disconnectAll.addEventListener("click", disconnectAll);
+  els.appiumStart.addEventListener("click", () => appium("start"));
+  els.appiumRestart.addEventListener("click", () => restartAppium("all"));
+  els.autoDevices.addEventListener("change", toggleAutoDevices);
+  els.appsButton.addEventListener("click", toggleAppsMenu);
+  els.appsMenu.addEventListener("click", (event) => event.stopPropagation());
+  document.addEventListener("click", () => { if (!els.appsMenu.hidden) closeAppsMenu(); });
+  els.appsCloseSocial.addEventListener("click", () => closeAllApps("social"));
+  els.appsCloseAll.addEventListener("click", () => closeAllApps("all"));
+  els.liveAppium.addEventListener("click", () => {
+    const udid = els.liveModal.dataset.udid;
+    if (!udid) return;
+    closeLive();
+    restartAppium(udid);
+  });
   els.themeToggle.addEventListener("click", cycleTheme);
   els.humanStart.addEventListener("click", startHuman);
+  els.humanPlatform.addEventListener("change", renderHumanNote);
   els.limitsReset.addEventListener("click", resetLimits);
   els.accountCheck.addEventListener("click", () => checkAccounts(null));
   for (const btn of document.querySelectorAll(".nav-item")) {
