@@ -3258,7 +3258,9 @@ class DashboardState:
             self._mark_done(platform_key, action, udid, key)
             self._record_analytics(platform_key, action, udid, True)
             self._audit(platform_key, action, udid, key, True)
-            if action == "switch":
+            # The tile shows the profile read_account reports (Facebook), so
+            # a switch on another app must not overwrite it
+            if action == "switch" and adapter.can_read_account:
                 self._remember_switch(udid, value)
             return _serialize(value)
 

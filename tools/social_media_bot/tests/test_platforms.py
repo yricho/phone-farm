@@ -205,6 +205,75 @@ def build_follow_elements(username="target.account", following_text=None):
     return elements, refs
 
 
+def build_instagram_follow(
+    username="target.account",
+    opened_title=None,
+    button_label="Ikuti",
+    after_follow="Mengikuti",
+):
+    """Instagram follow screens as seen on a phone, revealed step by step."""
+    ig = "com.instagram.android:id/"
+    suggested = FakeElement(  # home feed suggestion: must never be tapped
+        text="Ikuti", content_desc="Ikuti someone",
+        resource_id=ig + "inline_follow_button",
+    )
+    tab = FakeElement(content_desc="Cara dan Jelajahi", resource_id=ig + "search_tab")
+    bar = FakeElement(
+        text="Cari", content_desc="Cari", class_name="android.widget.Button",
+        resource_id=ig + "action_bar_search_edit_text", displayed=False,
+    )
+    keyword = FakeElement(
+        text=username, resource_id=ig + "row_search_keyword_title", displayed=False
+    )
+    lookalike = FakeElement(
+        text=username + "_official",
+        resource_id=ig + "row_search_user_username", displayed=False,
+    )
+    row = FakeElement(
+        text=username, resource_id=ig + "row_search_user_username", displayed=False
+    )
+    title = FakeElement(
+        text=opened_title or username, resource_id=ig + "action_bar_title",
+        displayed=False,
+    )
+    button = FakeElement(
+        text=button_label, content_desc=f"{button_label} Someone",
+        resource_id=ig + "profile_header_follow_button", displayed=False,
+    )
+
+    def show(*elements):
+        for element in elements:
+            element.displayed = True
+
+    def open_box(e):
+        e.class_name = "android.widget.EditText"
+        e.text = ""
+
+    def open_profile(e):
+        for element in (suggested, keyword, lookalike, row):
+            element.displayed = False
+        show(title, button)
+
+    tab.on_click = lambda e: (show(bar), setattr(suggested, "displayed", False))
+    bar.on_click = open_box
+    original_keys = FakeElement.send_keys
+
+    def typed(e, value):
+        original_keys(e, value)
+        show(keyword, lookalike, row)
+
+    bar.send_keys = typed.__get__(bar)
+    row.on_click = open_profile
+    if after_follow:
+        button.on_click = lambda e: setattr(e, "text", after_follow)
+    elements = [suggested, tab, bar, keyword, lookalike, row, title, button]
+    refs = {
+        "suggested": suggested, "keyword": keyword, "lookalike": lookalike,
+        "row": row, "button": button, "box": bar,
+    }
+    return elements, refs
+
+
 def build_post_elements(composer_text="Compose", submit_text="Post"):
     composer = FakeElement(text=composer_text, content_desc=composer_text)
     editor = FakeElement(class_name="android.widget.EditText")
@@ -331,7 +400,7 @@ class PlatformRegistryTests(unittest.TestCase):
         self.assertEqual(len(catalog), 5)
         self.assertEqual(
             sorted(catalog["instagram"]["actions"]),
-            ["comment", "follow", "like", "save"],
+            ["comment", "follow", "like", "save", "switch"],
         )
         self.assertEqual(
             sorted(catalog["x"]["actions"]),
@@ -550,20 +619,157 @@ class PlatformFlowTests(unittest.TestCase):
         self.addCleanup(sleep_patcher.stop)
 
     def test_instagram_follow_user(self):
-        elements, refs = build_follow_elements()
+        elements, refs = build_instagram_follow("s3_marketing_ai")
         driver = FakeDriver(elements)
 
         result = InstagramPlatform().follow_user(
-            driver, "target.account", delay_range=(0, 0), timeout=0.1
+            driver, "@s3_marketing_ai", delay_range=(0, 0), timeout=0.1
         )
 
         self.assertEqual(result.status, STATUS_FOLLOWED)
-        self.assertEqual(result.username, "target.account")
+        self.assertEqual(result.username, "s3_marketing_ai")
         self.assertEqual(driver.activated, ["com.instagram.android"])
-        self.assertEqual(refs["box"].text, "target.account")
-        self.assertEqual(refs["profile"].clicked, 1)
-        self.assertEqual(refs["follow"].clicked, 1)
-        self.assertEqual(driver.keycodes, [66])
+        self.assertEqual(refs["box"].text, "s3_marketing_ai")
+        # The account row, not the keyword suggestion or a lookalike name
+        self.assertEqual(refs["row"].clicked, 1)
+        self.assertEqual(refs["keyword"].clicked, 0)
+        self.assertEqual(refs["lookalike"].clicked, 0)
+        self.assertEqual(refs["suggested"].clicked, 0)
+        self.assertEqual(refs["button"].clicked, 1)
+        self.assertEqual(refs["button"].text, "Mengikuti")
+        self.assertEqual(driver.keycodes, [])  # Enter would open keywords
+
+    def _instagram_account_sheet(self, accounts, active):
+        """Profile page + account sheet as seen on a phone (y grows down)."""
+        ig = "com.instagram.android:id/"
+
+        class Box(FakeElement):
+            def __init__(self, y, **kwargs):
+                kwargs.setdefault("class_name", "android.view.ViewGroup")
+                super().__init__(**kwargs)
+                self.rect = {"x": 42, "y": y, "width": 996, "height": 160}
+
+        tab = FakeElement(content_desc="Profil", resource_id=ig + "profile_tab")
+        title = FakeElement(text=active, resource_id=ig + "action_bar_title")
+        behind = Box(369, content_desc="0pengikut")  # profile page, not a row
+
+        class Container(Box):  # sheet layout: no label, not clickable
+            def get_attribute(self, name):
+                return {"content-desc": "null", "clickable": "false"}.get(
+                    name, super().get_attribute(name)
+                )
+
+        container = Container(1000, displayed=False)
+        handle = Box(954, content_desc="Tutup", class_name="android.widget.Button",
+                     displayed=False)
+        rows = [Box(1038 + 170 * i, content_desc=name, displayed=False)
+                for i, name in enumerate(accounts)]
+        y = 1038 + 170 * len(accounts)
+        add = Box(y, content_desc="Tambahkan Instagram",
+                  class_name="android.widget.Button", displayed=False)
+        facebook = Box(y + 300, content_desc=f"{active}, FACEBOOK akun, 26 notifikasi",
+                       displayed=False)
+        threads = Box(y + 480, content_desc=f"{active}, THREADS akun", displayed=False)
+        sheet = [handle, container, *rows, add, facebook, threads]
+
+        def open_sheet(e):
+            for element in sheet:
+                element.displayed = True
+
+        def choose(row):
+            def click(e):
+                for element in sheet:
+                    element.displayed = False
+                title.text = row.content_desc
+            return click
+
+        title.on_click = open_sheet
+        for row in rows:
+            row.on_click = choose(row)
+        elements = [tab, title, behind, *sheet]
+        return elements, {"title": title, "rows": rows,
+                          "others": [behind, container, facebook, threads, add]}
+
+    def test_instagram_switch_to_next_account(self):
+        elements, refs = self._instagram_account_sheet(
+            ["marthaweldan", "second.acct"], active="marthaweldan"
+        )
+        result = InstagramPlatform().switch_account(
+            FakeDriver(elements), "next", delay_range=(0, 0), timeout=0.1
+        )
+        self.assertEqual(result.status, "switched")
+        self.assertEqual((result.from_account, result.to_account),
+                         ("marthaweldan", "second.acct"))
+        self.assertEqual(refs["rows"][1].clicked, 1)
+        self.assertEqual(refs["rows"][0].clicked, 0)
+        for element in refs["others"]:  # never Facebook/Threads/add account
+            self.assertEqual(element.clicked, 0)
+
+    def test_instagram_switch_by_name_and_already_active(self):
+        elements, refs = self._instagram_account_sheet(
+            ["marthaweldan", "second.acct", "third"], active="marthaweldan"
+        )
+        result = InstagramPlatform().switch_account(
+            FakeDriver(elements), "@Third", delay_range=(0, 0), timeout=0.1
+        )
+        self.assertEqual(result.to_account, "third")
+        self.assertEqual(refs["rows"][2].clicked, 1)
+
+        elements, refs = self._instagram_account_sheet(
+            ["marthaweldan", "second.acct"], active="marthaweldan"
+        )
+        result = InstagramPlatform().switch_account(
+            FakeDriver(elements), "marthaweldan", delay_range=(0, 0), timeout=0.1
+        )
+        self.assertEqual(result.status, "already_active")
+        self.assertEqual(refs["title"].clicked, 0)
+
+    def test_instagram_switch_explains_a_single_account(self):
+        elements, refs = self._instagram_account_sheet(
+            ["marthaweldan"], active="marthaweldan"
+        )
+        driver = FakeDriver(elements)
+        with self.assertRaisesRegex(Exception, "Only one Instagram account"):
+            InstagramPlatform().switch_account(
+                driver, "next", delay_range=(0, 0), timeout=0.1
+            )
+        for element in refs["others"] + refs["rows"]:
+            self.assertEqual(element.clicked, 0)
+        self.assertEqual(driver.keycodes, [4])  # sheet closed again
+
+        elements, _ = self._instagram_account_sheet(
+            ["marthaweldan", "b"], active="marthaweldan"
+        )
+        with self.assertRaisesRegex(Exception, "not signed in"):
+            InstagramPlatform().switch_account(
+                FakeDriver(elements), "nobody", delay_range=(0, 0), timeout=0.1
+            )
+
+    def test_instagram_follow_already_following(self):
+        elements, refs = build_instagram_follow(button_label="Mengikuti")
+        result = InstagramPlatform().follow_user(
+            FakeDriver(elements), "target.account", delay_range=(0, 0), timeout=0.1
+        )
+        self.assertEqual(result.status, "already_following")
+        self.assertEqual(refs["button"].clicked, 0)
+
+    def test_instagram_follow_refuses_a_different_profile(self):
+        elements, refs = build_instagram_follow(opened_title="someone.else")
+        with self.assertRaisesRegex(Exception, "did not open the profile"):
+            InstagramPlatform().follow_user(
+                FakeDriver(elements), "target.account",
+                delay_range=(0, 0), timeout=0.1,
+            )
+        self.assertEqual(refs["button"].clicked, 0)
+
+    def test_instagram_follow_reports_a_tap_that_did_not_register(self):
+        elements, refs = build_instagram_follow(after_follow=None)
+        with self.assertRaisesRegex(Exception, "follow did not register"):
+            InstagramPlatform().follow_user(
+                FakeDriver(elements), "target.account",
+                delay_range=(0, 0), timeout=0.1,
+            )
+        self.assertEqual(refs["button"].clicked, 1)
 
     def test_threads_post(self):
         elements, refs = build_post_elements(composer_text="Create")
@@ -882,6 +1088,58 @@ class PlatformFlowTests(unittest.TestCase):
                 FakeDriver([editor, send]), url, "halo semua", **fast
             )
 
+    def test_instagram_reel_like_reads_the_heart_colour(self):
+        # Reels keep the label "Suka" in both states; only the heart is red.
+        import io
+        from PIL import Image
+
+        class Heart(FakeElement):
+            rect = {"x": 10, "y": 10, "width": 20, "height": 20}
+
+        class ScreenDriver(FakeDriver):
+            def __init__(self, elements, red):
+                super().__init__(elements)
+                self.red = red
+
+            def get_screenshot_as_png(self):
+                image = Image.new("RGB", (40, 40), (0, 0, 0))
+                if self.red:
+                    image.paste((255, 48, 64), (12, 12, 28, 28))
+                else:  # white outline of an unliked heart
+                    image.paste((255, 255, 255), (12, 12, 28, 14))
+                out = io.BytesIO()
+                image.save(out, "PNG")
+                return out.getvalue()
+
+        url = "https://www.instagram.com/reels/x/"
+        reel = "com.instagram.android:id/like_button"
+
+        # Already liked: must not be tapped (a tap would unlike it)
+        liked = Heart(content_desc="Suka", resource_id=reel)
+        result = InstagramPlatform().like_post(
+            ScreenDriver([liked], red=True), url, delay_range=(0, 0), timeout=0.1
+        )
+        self.assertEqual(result.status, "already_liked")
+        self.assertEqual(liked.clicked, 0)
+
+        # Not liked: tapped, then confirmed by the heart turning red
+        button = Heart(content_desc="Suka", resource_id=reel)
+        driver = ScreenDriver([button], red=False)
+        button.on_click = lambda e: setattr(driver, "red", True)
+        result = InstagramPlatform().like_post(
+            driver, url, delay_range=(0, 0), timeout=0.1
+        )
+        self.assertEqual(result.status, STATUS_LIKED)
+        self.assertEqual(button.clicked, 1)
+
+        # Tap ignored: heart stays white -> reported as failed
+        button = Heart(content_desc="Suka", resource_id=reel)
+        with self.assertRaisesRegex(Exception, "like did not register"):
+            InstagramPlatform().like_post(
+                ScreenDriver([button], red=False), url,
+                delay_range=(0, 0), timeout=0.1,
+            )
+
     def test_verification_is_off_for_unchecked_platforms(self):
         like = FakeElement(content_desc="Like")  # label never changes
         result = TikTokPlatform().like_post(
@@ -952,7 +1210,7 @@ class PlatformFlowTests(unittest.TestCase):
             )
 
     def test_default_random_delay_is_between_3_and_7_seconds(self):
-        elements, _refs = build_follow_elements()
+        elements, _refs = build_instagram_follow()
         driver = FakeDriver(elements)
 
         with mock.patch.object(
