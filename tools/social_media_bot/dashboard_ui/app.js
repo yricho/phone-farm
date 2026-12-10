@@ -305,7 +305,8 @@
     return devices().filter((d) => {
       if (!query) return true;
       const account = (d.account && d.account.name) || "";
-      return [slotName(d), d.udid, account].some((value) => value.toLowerCase().includes(query));
+      const apps = appAccounts(d).map((app) => app.name);
+      return [slotName(d), d.udid, account, ...apps].some((value) => value.toLowerCase().includes(query));
     });
   }
 
@@ -389,22 +390,53 @@
     return online;
   }
 
+  // Short tags for the active account of the other apps (switch results).
+  const APP_TAGS = { instagram: "IG", threads: "Threads", tiktok: "TikTok", x: "X" };
+
+  function appAccounts(device) {
+    return Object.entries(device.app_accounts || {})
+      .filter(([, entry]) => entry && entry.name)
+      .map(([key, entry]) => ({
+        key,
+        tag: APP_TAGS[key] || entry.label || key,
+        label: entry.label || key,
+        name: entry.name,
+        checked_at: entry.checked_at,
+      }));
+  }
+
   function renderAccount(node, device, online) {
     const account = device.account;
+    const apps = appAccounts(device);
     node.replaceChildren();
-    node.classList.toggle("unknown", !account);
+    node.classList.toggle("unknown", !account && !apps.length);
     node.disabled = !online;
+    const lines = [];
+    // Line 1: Facebook profile (or the "check" prompt); line 2: other apps
+    const main = el("span", "acc-main");
+    main.append(icon("user"));
     if (account && account.name) {
-      node.append(icon("user"), el("span", null, account.name));
+      main.append(el("span", "acc-fb", account.name));
       const others = (account.accounts || []).filter((n) => n !== account.name);
-      node.title =
-        `Akun aktif: ${account.name}` +
-        (others.length ? `\nAkun lain: ${others.join(", ")}` : "") +
-        `\nDicek ${timeLabel(account.checked_at)} · klik untuk cek ulang`;
+      lines.push(`Facebook: ${account.name} (dicek ${timeLabel(account.checked_at)})`);
+      if (others.length) lines.push(`Akun Facebook lain: ${others.join(", ")}`);
     } else {
-      node.append(icon("user"), el("span", null, online ? "Cek akun" : "Akun belum dicek"));
-      node.title = "Lihat akun Facebook yang sedang login (hanya membaca)";
+      main.append(el("span", "acc-fb", online ? "Cek akun" : "Akun belum dicek"));
     }
+    node.append(main);
+    if (apps.length) {
+      const row = el("span", "acc-apps");
+      for (const app of apps) {
+        const chip = el("span", "app-acc");
+        chip.append(el("b", null, app.tag), document.createTextNode(` ${app.name}`));
+        row.append(chip);
+        lines.push(`${app.label}: ${app.name} (ganti akun ${timeLabel(app.checked_at)})`);
+      }
+      node.append(row);
+    }
+    node.title = lines.length
+      ? `${lines.join("\n")}\nKlik untuk cek ulang akun Facebook`
+      : "Lihat akun Facebook yang sedang login (hanya membaca)";
   }
 
   function updateTile(tile, device, index) {
@@ -493,8 +525,10 @@
     const device = deviceByUdid(udid);
     if (!device || !device.connected) return;
     els.liveTitle.textContent = slotName(device);
-    const account = device.account && device.account.name ? ` · ${device.account.name}` : "";
-    els.liveSub.textContent = `${device.udid}${account}`;
+    const names = [];
+    if (device.account && device.account.name) names.push(device.account.name);
+    for (const app of appAccounts(device)) names.push(`${app.tag} ${app.name}`);
+    els.liveSub.textContent = [device.udid, ...names].join(" · ");
     els.liveImg.src = `/api/devices/${encodeURIComponent(udid)}/stream`;
     els.liveModal.hidden = false;
     els.liveModal.dataset.udid = udid;
@@ -744,6 +778,12 @@
       if (account && account.accounts && account.accounts.length > 1) {
         value.title = `Semua akun: ${account.accounts.join(", ")}`;
         value.append(el("small", null, ` +${account.accounts.length - 1} akun`));
+      }
+      for (const app of appAccounts(device)) {
+        const chip = el("span", "app-acc");
+        chip.title = `${app.label} · ganti akun ${timeLabel(app.checked_at)}`;
+        chip.append(el("b", null, app.tag), document.createTextNode(` ${app.name}`));
+        value.append(chip);
       }
       row.append(name, value, el("span", "muted", account ? timeLabel(account.checked_at) : ""));
       return row;

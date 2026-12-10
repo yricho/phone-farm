@@ -1617,6 +1617,9 @@ class DashboardState:
         self._audio_lock = threading.Lock()
         #: Signed-in profile per phone: {"name", "accounts", "checked_at"}.
         self._accounts: Dict[str, Dict[str, Any]] = {}
+        #: Active account per phone in the other apps, from switch results:
+        #: {udid: {platform: {"name", "checked_at"}}}.
+        self._app_accounts: Dict[str, Dict[str, Dict[str, Any]]] = {}
         #: When each phone's Appium session was last restored.
         self._reconnected_at: Dict[str, float] = {}
         self._health: Dict[str, Any] = {
@@ -1770,6 +1773,18 @@ class DashboardState:
                 for udid, entry in accounts.items()
                 if isinstance(entry, Mapping) and entry.get("name")
             }
+        app_accounts = data.get("app_accounts")
+        if isinstance(app_accounts, Mapping):
+            for udid, per_app in app_accounts.items():
+                if not isinstance(per_app, Mapping):
+                    continue
+                kept = {
+                    str(key): dict(entry)
+                    for key, entry in per_app.items()
+                    if isinstance(entry, Mapping) and entry.get("name")
+                }
+                if kept:
+                    self._app_accounts[str(udid)] = kept
 
         max_id = 0
         for raw in data.get("scheduled", []):
@@ -1838,6 +1853,10 @@ class DashboardState:
                     "saved_volume": dict(self._saved_volumes),
                 },
                 "accounts": dict(self._accounts),
+                "app_accounts": {
+                    udid: {key: dict(entry) for key, entry in per_app.items()}
+                    for udid, per_app in self._app_accounts.items()
+                },
                 "scheduled": scheduled,
             }
         temporary = self._state_path.with_name(
@@ -3258,10 +3277,8 @@ class DashboardState:
             self._mark_done(platform_key, action, udid, key)
             self._record_analytics(platform_key, action, udid, True)
             self._audit(platform_key, action, udid, key, True)
-            # The tile shows the profile read_account reports (Facebook), so
-            # a switch on another app must not overwrite it
-            if action == "switch" and adapter.can_read_account:
-                self._remember_switch(udid, value)
+            if action == "switch":
+                self._remember_switch(udid, value, adapter)
             return _serialize(value)
 
         def run_dry(driver: Any, udid: str) -> Any:
@@ -3336,10 +3353,21 @@ class DashboardState:
             self._accounts[udid] = entry
         self._persist_state()
 
-    def _remember_switch(self, udid: str, value: Any) -> None:
+    def _remember_switch(self, udid: str, value: Any, adapter: Any = None) -> None:
         name = getattr(value, "to_account", "") or ""
-        if name:
+        if not name:
+            return
+        if adapter is None or adapter.can_read_account:
+            # The platform whose profile the tile's "Cek akun" reads (Facebook)
             self._remember_account(udid, name)
+            return
+        with self._lock:
+            self._app_accounts.setdefault(udid, {})[adapter.key] = {
+                "name": name,
+                "label": adapter.label,
+                "checked_at": time.time(),
+            }
+        self._persist_state()
 
     def _do_account(self, payload: Dict[str, Any]) -> Any:
         platform_key = payload.get("platform", self._default_platform)
@@ -3609,6 +3637,10 @@ class DashboardState:
         with self._lock:
             muted_states = dict(self._audio_muted)
             accounts = {udid: dict(entry) for udid, entry in self._accounts.items()}
+            app_accounts = {
+                udid: {key: dict(entry) for key, entry in per_app.items()}
+                for udid, per_app in self._app_accounts.items()
+            }
             reconnected = dict(self._reconnected_at)
         devices = []
         for spec in self.rack.devices:
@@ -3634,6 +3666,7 @@ class DashboardState:
                     ),
                     "appium": health.get("appium", {}).get(int(spec.appium_port)),
                     "account": accounts.get(spec.udid),
+                    "app_accounts": app_accounts.get(spec.udid, {}),
                     "reconnected_at": restored,
                 }
             )

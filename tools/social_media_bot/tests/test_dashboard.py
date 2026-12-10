@@ -2598,6 +2598,38 @@ class DashboardUxFeatureTests(unittest.TestCase):
         self.assertEqual(devices["d1"]["account"]["name"], "Budi")
         self.assertIsNone(devices["d0"]["account"])
 
+    def test_switch_on_another_app_shows_its_own_account(self):
+        class InstagramLike(DryRunPlatform):
+            info = dashboard.PlatformInfo(
+                "instagram", "Instagram", "com.instagram.android",
+                {"switch": ("account",)},
+            )
+            can_read_account = False
+
+            def switch_account(self, driver, account="next", **kwargs):
+                from models import SwitchResult
+
+                return SwitchResult(account, "switched", "marthaweldan", "rete30417")
+
+        self.state._platforms["instagram"] = InstagramLike()
+        self.state._accounts["d1"] = {"name": "Ayu Lestari", "checked_at": 1.0}
+
+        job = self.state.submit_action(
+            "switch", "d1", {"account": "next"}, platform="instagram"
+        )
+        done = wait_job(self.state, job["id"])
+        self.assertEqual(done["status"], "succeeded")
+
+        device = {d["udid"]: d for d in self.state.status()["devices"]}["d1"]
+        # The Facebook profile on the tile stays; Instagram gets its own entry
+        self.assertEqual(device["account"]["name"], "Ayu Lestari")
+        self.assertEqual(device["app_accounts"]["instagram"]["name"], "rete30417")
+        self.assertEqual(device["app_accounts"]["instagram"]["label"], "Instagram")
+
+        restarted = self.make_state()
+        device = {d["udid"]: d for d in restarted.status()["devices"]}["d1"]
+        self.assertEqual(device["app_accounts"]["instagram"]["name"], "rete30417")
+
     def test_account_check_rejects_unknown_devices(self):
         with self.assertRaises(ValueError):
             self.state.submit_account_check("nope")
