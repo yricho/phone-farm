@@ -165,6 +165,8 @@ class DashboardUiSmokeTests(unittest.TestCase):
                 "127.0.0.1",
                 "--port",
                 str(self.server_port),
+                # Phones plugged into this machine must not join the test rack
+                "--no-auto-devices",
             ],
             cwd=ROOT,
             # Never inherit a real OpenRouter key: the UI must show the "off" state.
@@ -381,6 +383,39 @@ class DashboardUiSmokeTests(unittest.TestCase):
         )
 
         self.assertTrue(all(result.values()), result)
+
+    def test_appium_controls_follow_the_server_state(self):
+        result = self._evaluate(
+            "({"
+            "tools: !document.getElementById('appium-tools').hidden,"
+            "start: Boolean(document.getElementById('appium-start')),"
+            "restart: Boolean(document.getElementById('live-appium')),"
+            "auto: document.getElementById('auto-devices').checked"
+            "})",
+            90,
+        )
+
+        # Local Appium host: the controls show; --no-auto-devices: switch off
+        self.assertEqual(
+            result, {"tools": True, "start": True, "restart": True, "auto": False}
+        )
+
+    def test_apps_menu_lists_every_platform(self):
+        self._evaluate("document.getElementById('apps-button').click()", 95)
+        result = self._evaluate(
+            "({"
+            "open: !document.getElementById('apps-menu').hidden,"
+            "apps: [...document.querySelectorAll('#apps-open .menu-chip')]"
+            ".map((b) => b.textContent).sort().join(','),"
+            "closeAll: Boolean(document.getElementById('apps-close-all'))"
+            "})",
+            96,
+        )
+
+        self.assertEqual(
+            result,
+            {"open": True, "apps": "Facebook,Instagram,Threads,TikTok,X", "closeAll": True},
+        )
 
     def test_post_action_shows_the_ai_text_row(self):
         self._evaluate("document.getElementById('open-action').click()", 60)

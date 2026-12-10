@@ -89,6 +89,22 @@
           </div>
           <div class="meter"><span id="online-meter" style="width:0%"></span></div>
           <div id="health-line" class="health-line"></div>
+          <div id="appium-tools" class="appium-tools" hidden>
+            <span class="appium-title">Server Appium</span>
+            <div class="appium-buttons">
+              <button id="appium-start" class="btn small" type="button" title="Nyalakan server Appium yang mati (yang sudah jalan dibiarkan)">
+                <svg class="ico"><use href="#i-play"/></svg><span>Start</span>
+              </button>
+              <button id="appium-restart" class="btn small ghost" type="button" title="Matikan lalu nyalakan semua server Appium; HP yang tersambung disambung lagi">
+                <svg class="ico"><use href="#i-refresh"/></svg><span>Restart</span>
+              </button>
+            </div>
+            <label class="check switch auto-switch">
+              <input id="auto-devices" type="checkbox">
+              <span class="track"><span class="thumb"></span></span>
+              <span><strong>Deteksi HP otomatis</strong><small>HP baru di USB: slot ditambah, Appium dinyalakan, lalu disambungkan.</small></span>
+            </label>
+          </div>
         </div>
         <button id="connect-all" class="btn block primary" type="button">
           <svg class="ico"><use href="#i-plug"/></svg><span>Connect semua</span>
@@ -119,6 +135,25 @@
           <svg class="ico"><use href="#i-maximize"/></svg>
           <input id="tile-size" type="range" min="160" max="420" value="240" aria-label="Ukuran tile">
         </label>
+        <div class="apps-menu-wrap">
+          <button id="apps-button" class="btn" type="button" aria-haspopup="menu" aria-expanded="false">
+            <svg class="ico"><use href="#i-layers"/></svg><span>Aplikasi</span>
+          </button>
+          <div id="apps-menu" class="apps-menu" role="menu" hidden>
+            <p id="apps-target" class="apps-target"></p>
+            <span class="apps-head">Buka</span>
+            <div id="apps-open" class="apps-open"></div>
+            <span class="apps-head">Tutup</span>
+            <button id="apps-close-social" class="menu-item" type="button" role="menuitem">
+              <svg class="ico"><use href="#i-x-circle"/></svg>
+              <span><strong>Tutup aplikasi sosmed</strong><small>Facebook, Instagram, Threads, TikTok, X</small></span>
+            </button>
+            <button id="apps-close-all" class="menu-item danger" type="button" role="menuitem">
+              <svg class="ico"><use href="#i-power"/></svg>
+              <span><strong>Tutup semua aplikasi</strong><small>Semua aplikasi yang berjalan; HP kembali ke layar utama</small></span>
+            </button>
+          </div>
+        </div>
         <button id="open-action" class="btn primary glow" type="button">
           <svg class="ico"><use href="#i-zap"/></svg><span>Aksi</span>
         </button>
@@ -159,10 +194,15 @@
               <span class="panel-icon"><svg class="ico"><use href="#i-coffee"/></svg></span>
               <div>
                 <h2>Aktivitas manusia</h2>
-                <p class="muted">Scroll dan tonton sebentar di perangkat yang dipilih, lalu kembali ke layar awal.</p>
+                <p class="muted">Aplikasi dibuka, lalu scroll dan tonton seperti orang biasa (tanpa tap acak) di perangkat yang dipilih, lalu kembali ke layar awal.</p>
               </div>
             </div>
             <div class="row">
+              <label class="inline">Aplikasi
+                <select id="human-platform">
+                  <option value="mix">Campuran (acak)</option>
+                </select>
+              </label>
               <label class="inline">Durasi
                 <select id="human-minutes">
                   <option value="5">5 menit</option>
@@ -176,6 +216,7 @@
                 <svg class="ico"><use href="#i-play"/></svg><span>Mulai</span>
               </button>
             </div>
+            <p id="human-note" class="hint"></p>
           </div>
           <div class="panel">
             <div class="panel-head">
@@ -272,6 +313,9 @@
           <h2 id="live-title">Layar</h2>
           <small id="live-sub" class="muted"></small>
         </div>
+        <button id="live-appium" class="btn small ghost" type="button" title="Restart server Appium HP ini (sesi disambung lagi)">
+          <svg class="ico"><use href="#i-refresh"/></svg><span>Restart Appium</span>
+        </button>
         <button id="live-close" class="icon-btn" type="button" aria-label="Tutup">
           <svg class="ico"><use href="#i-x"/></svg>
         </button>

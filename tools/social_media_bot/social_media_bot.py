@@ -22,6 +22,8 @@ Typical usage::
 from __future__ import annotations
 
 import logging
+import shutil
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -182,6 +184,82 @@ class DeviceTaskResult:
         return self.error is None
 
 
+#: UiAutomator2 forwards one host port per session (``systemPort``, range
+#: 8200-8299). Left alone, several sessions starting at once can pick the same
+#: free port and break each other, so each Appium port gets its own.
+SYSTEM_PORT_BASE = 8200
+SYSTEM_PORT_SPAN = 100
+DEFAULT_APPIUM_PORT = 4723
+#: Port of the UiAutomator2 server on the phone (target of the forward).
+UIA2_DEVICE_PORT = 6790
+#: Appium hosts on this machine: only their adb forwards are ours to clean.
+LOCAL_APPIUM_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+
+
+def release_stale_forwards(
+    udid: str,
+    *,
+    adb: Optional[str] = None,
+    run: Callable[..., Any] = subprocess.run,
+    logger: Optional[logging.Logger] = None,
+) -> List[str]:
+    """Remove this phone's leftover UiAutomator2 port forwards.
+
+    A session that was never closed (dashboard killed, cable pulled) leaves
+    ``adb forward tcp:82xx tcp:6790`` behind. The next session then either
+    fails ("local port #8200 is busy") or takes the next port, and over time
+    the 8200-8299 range runs out on a big rack. Only forwards of *udid* to the
+    UiAutomator2 port are removed; other phones and tools are left alone.
+    """
+    binary = adb or shutil.which("adb") or "adb"
+    log = logger or logging.getLogger(__name__)
+    try:
+        listing = run(
+            [binary, "forward", "--list"], capture_output=True, text=True, timeout=5
+        ).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return []
+    removed: List[str] = []
+    for line in listing.splitlines():
+        parts = line.split()
+        if len(parts) != 3 or parts[0] != udid or parts[2] != f"tcp:{UIA2_DEVICE_PORT}":
+            continue
+        local = parts[1]
+        if not local.startswith("tcp:") or not local[4:].isdigit():
+            continue
+        if not SYSTEM_PORT_BASE <= int(local[4:]) < SYSTEM_PORT_BASE + SYSTEM_PORT_SPAN:
+            continue
+        try:
+            run([binary, "-s", udid, "forward", "--remove", local],
+                capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        removed.append(local)
+    if removed:
+        log.info("Removed stale UiAutomator2 forward(s) of %s: %s", udid, ", ".join(removed))
+    return removed
+
+
+def _with_system_port(
+    extra: Optional[Mapping[str, Any]], appium_port: int, server_path: Optional[str]
+) -> Optional[Mapping[str, Any]]:
+    """Add ``appium:systemPort`` derived from the Appium port (4723 -> 8200).
+
+    Only for plain local servers (no GADS ``server_path``) and when the caller
+    did not choose one; ports outside 4723-4822 keep the driver's own choice.
+    """
+    if server_path:
+        return extra
+    if extra and any(key in extra for key in ("appium:systemPort", "systemPort")):
+        return extra
+    offset = int(appium_port) - DEFAULT_APPIUM_PORT
+    if not 0 <= offset < SYSTEM_PORT_SPAN:
+        return extra
+    merged = dict(extra or {})
+    merged["appium:systemPort"] = SYSTEM_PORT_BASE + offset
+    return merged
+
+
 class SocialMediaBot:
     """Owns one Appium session per Android device.
 
@@ -266,6 +344,8 @@ class SocialMediaBot:
             raise ValueError("max_workers must be >= 1")
 
         self._host = normalized_host
+        #: Cleans leftover adb forwards before a local session (None = off).
+        self._release_forwards: Optional[Callable[..., Any]] = release_stale_forwards
         self._scheme = normalized_scheme
         self._client_secret = client_secret
         self._platform_name = platform_name
@@ -426,6 +506,8 @@ class SocialMediaBot:
         clean_udid = self._validate_udid(udid)
         port = self._validate_port(appium_port)
         server_url = self._build_server_url(port, server_path)
+        if self._host in LOCAL_APPIUM_HOSTS:
+            extra_capabilities = _with_system_port(extra_capabilities, port, server_path)
         capabilities = self._build_capabilities(
             clean_udid,
             platform_version=platform_version,
@@ -657,6 +739,8 @@ class SocialMediaBot:
 
             last_error: Optional[Exception] = None
             for attempt in range(1, attempts + 1):
+                # A crashed server leaves its forward behind ("port #8200 is busy")
+                self._free_system_port(udid, connection.capabilities)
                 try:
                     driver = self._create_driver(
                         connection.server_url, connection.capabilities
@@ -819,6 +903,19 @@ class SocialMediaBot:
                 udid: str(error) for udid, error in failures.items()
             }
 
+    def _free_system_port(self, udid: str, capabilities: Mapping[str, Any]) -> None:
+        """Drop leftover forwards before a local session takes its systemPort."""
+        if (
+            self._release_forwards is None
+            or self._host not in LOCAL_APPIUM_HOSTS
+            or "appium:systemPort" not in capabilities
+        ):
+            return
+        try:
+            self._release_forwards(udid, logger=self._logger)
+        except Exception:  # never block a connect on housekeeping
+            self._logger.debug("Forward cleanup failed for %s", udid, exc_info=True)
+
     def _open_session(
         self,
         udid: str,
@@ -836,6 +933,9 @@ class SocialMediaBot:
                 udid,
             )
             self._quit_driver(udid, previous.driver)
+
+        # After the old session is closed: its forward is now an orphan
+        self._free_system_port(udid, capabilities)
 
         self._logger.info("Creating Appium session for %s on %s", udid, server_url)
         driver = self._create_driver(server_url, capabilities)

@@ -37,6 +37,8 @@ class XPlatform(PlatformAdapter):
             "save": ("url",),
         },
         notes="Post teks maksimal 280 karakter (akun gratis).",
+        # com.x.android.main.MainActivity (checked on a phone)
+        main_activities=("MainActivity",),
     )
 
     #: Best effort: the X app handles its own web home link.

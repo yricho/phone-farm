@@ -37,6 +37,8 @@ class ThreadsPlatform(PlatformAdapter):
             "save": ("url",),
         },
         notes="Threads mendukung posting teks, follow dan balasan.",
+        # ...barcelona.mainactivity.BarcelonaActivity (checked on a phone)
+        main_activities=("BarcelonaActivity",),
     )
 
     #: Best effort: the Threads app handles its own web home link.
