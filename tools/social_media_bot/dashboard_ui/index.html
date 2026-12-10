@@ -3,1160 +3,284 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#070a0d">
-  <title>SocialMediaBot · Phone Farm Dashboard</title>
-  <script>
-    (() => {
-      const key = "gads.theme"; /* Keep in sync with THEME_KEY in app.js. */
-      let theme = "dark";
-      try {
-        const saved = localStorage.getItem(key);
-        if (saved === "light" || saved === "dark") theme = saved;
-      } catch (error) {
-        /* localStorage can be unavailable in private mode */
-      }
-      document.documentElement.dataset.theme = theme;
-    })();
-    (() => {
-      const key = "gads.view"; /* Keep in sync with VIEW_KEY in app.js. */
-      let view = "v2";
-      try {
-        const saved = localStorage.getItem(key);
-        if (saved === "v2" || saved === "v3") view = saved;
-      } catch (error) {
-        /* localStorage can be unavailable in private mode */
-      }
-      try {
-        const requested = new URLSearchParams(location.search).get("view");
-        if (requested === "v2" || requested === "v3") view = requested;
-      } catch (error) {
-        /* URLSearchParams can be unavailable in exotic browsers */
-      }
-      document.documentElement.dataset.view = view;
-    })();
-  </script>
+  <title>PhoneFarm · Social Media</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <div id="offline-banner" class="offline-banner" hidden>
-    Dashboard tidak terhubung ke server. Mencoba ulang…
-  </div>
-
-  <svg class="icon-sprite" aria-hidden="true" focusable="false">
-    <symbol id="icon-plug" viewBox="0 0 24 24">
-      <path d="M9 3v5M15 3v5"></path>
-      <path d="M6 8h12v3a6 6 0 0 1-12 0V8Z"></path>
-      <path d="M12 17v4"></path>
-    </symbol>
-    <symbol id="icon-power" viewBox="0 0 24 24">
-      <path d="M12 3v9"></path>
-      <path d="M6.6 6.6a8 8 0 1 0 10.8 0"></path>
-    </symbol>
-    <symbol id="icon-refresh" viewBox="0 0 24 24">
-      <path d="M20 11a8 8 0 1 0-2.3 6.7"></path>
-      <path d="M20 4v7h-7"></path>
-    </symbol>
-    <symbol id="icon-stop" viewBox="0 0 24 24">
-      <rect x="6.5" y="6.5" width="11" height="11" rx="1.5"></rect>
-    </symbol>
-    <symbol id="icon-arrow-left" viewBox="0 0 24 24">
-      <path d="M19 12H5M11 18l-6-6 6-6"></path>
-    </symbol>
-    <symbol id="icon-home" viewBox="0 0 24 24">
-      <path d="m3 11 9-8 9 8"></path>
-      <path d="M5.5 9.5V21h13V9.5"></path>
-    </symbol>
-    <symbol id="icon-corner-down-left" viewBox="0 0 24 24">
-      <path d="M20 5v7a3 3 0 0 1-3 3H5"></path>
-      <path d="m9 11-4 4 4 4"></path>
-    </symbol>
-    <symbol id="icon-send" viewBox="0 0 24 24">
-      <path d="M21 3 10.5 13.5"></path>
-      <path d="M21 3 14.5 21l-4-8-8-4L21 3Z"></path>
-    </symbol>
-    <symbol id="icon-chevron-left" viewBox="0 0 24 24">
-      <path d="m15 18-6-6 6-6"></path>
-    </symbol>
-    <symbol id="icon-chevron-right" viewBox="0 0 24 24">
-      <path d="m9 18 6-6-6-6"></path>
-    </symbol>
-    <symbol id="icon-chevron-down" viewBox="0 0 24 24">
-      <path d="m6 9 6 6 6-6"></path>
-    </symbol>
-    <symbol id="icon-scan" viewBox="0 0 24 24">
-      <path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"></path>
-      <rect x="8" y="8" width="8" height="8" rx="1.5"></rect>
-    </symbol>
-    <symbol id="icon-plus" viewBox="0 0 24 24">
-      <path d="M12 5v14M5 12h14"></path>
-    </symbol>
-    <symbol id="icon-save" viewBox="0 0 24 24">
-      <path d="M5 3h11l3 3v15H5V3Z"></path>
-      <path d="M8 3v6h8V3M8 21v-7h8v7"></path>
-    </symbol>
-    <symbol id="icon-x" viewBox="0 0 24 24">
-      <path d="M6 6l12 12M18 6 6 18"></path>
-    </symbol>
-    <symbol id="icon-sparkle" viewBox="0 0 24 24">
-      <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z"></path>
-      <path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z"></path>
-    </symbol>
-    <symbol id="icon-play" viewBox="0 0 24 24">
-      <path d="M8 5.5v13l10-6.5-10-6.5Z"></path>
-    </symbol>
-    <symbol id="icon-single" viewBox="0 0 24 24">
-      <circle cx="12" cy="8" r="3.5"></circle>
-      <path d="M4.5 20a7.5 7.5 0 0 1 15 0"></path>
-    </symbol>
-    <symbol id="icon-bulk" viewBox="0 0 24 24">
-      <path d="m12 3 9 5-9 5-9-5 9-5Z"></path>
-      <path d="m3 12 9 5 9-5M3 16l9 5 9-5"></path>
-    </symbol>
-    <symbol id="icon-activity" viewBox="0 0 24 24">
-      <path d="M2.5 12h4l2.5-6 4 12 2.5-6h6"></path>
-    </symbol>
-    <symbol id="icon-bell" viewBox="0 0 24 24">
-      <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"></path>
-      <path d="M10 21h4"></path>
-    </symbol>
-    <symbol id="icon-pause" viewBox="0 0 24 24">
-      <path d="M9 5v14M15 5v14"></path>
-    </symbol>
-    <symbol id="icon-trash" viewBox="0 0 24 24">
-      <path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 11v6M14 11v6"></path>
-    </symbol>
-    <symbol id="icon-volume" viewBox="0 0 24 24">
-      <path d="M3 9v6h4l5 5V4L7 9H3Z"></path>
-      <path d="M15.5 8.5a5 5 0 0 1 0 7"></path>
-      <path d="M18 6a8.5 8.5 0 0 1 0 12"></path>
-    </symbol>
-    <symbol id="icon-volume-off" viewBox="0 0 24 24">
-      <path d="M3 9v6h4l5 5V4L7 9H3Z"></path>
-      <path d="m16 9 5 6M21 9l-5 6"></path>
-    </symbol>
-    <symbol id="icon-apps" viewBox="0 0 24 24">
-      <rect x="3.5" y="3.5" width="7" height="7" rx="1.5"></rect>
-      <rect x="13.5" y="3.5" width="7" height="7" rx="1.5"></rect>
-      <rect x="3.5" y="13.5" width="7" height="7" rx="1.5"></rect>
-      <rect x="13.5" y="13.5" width="7" height="7" rx="1.5"></rect>
-    </symbol>
-    <symbol id="icon-camera" viewBox="0 0 24 24">
-      <path d="M4 8h3l1.6-2.5h6.8L17 8h3v11H4V8Z"></path>
-      <circle cx="12" cy="13.2" r="3.2"></circle>
-    </symbol>
-    <symbol id="icon-terminal" viewBox="0 0 24 24">
-      <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
-      <path d="m7 9 3 3-3 3M13.5 15H17"></path>
-    </symbol>
-    <symbol id="icon-info" viewBox="0 0 24 24">
-      <circle cx="12" cy="12" r="9"></circle>
-      <path d="M12 11v5M12 7.8h.01"></path>
-    </symbol>
-    <symbol id="icon-heart" viewBox="0 0 24 24">
-      <path d="M12 20.5 4.7 13a4.8 4.8 0 0 1 6.8-6.8l.5.5.5-.5a4.8 4.8 0 0 1 6.8 6.8L12 20.5Z"></path>
-    </symbol>
-    <symbol id="icon-layers" viewBox="0 0 24 24">
-      <path d="m12 3 9 5-9 5-9-5 9-5Z"></path>
-      <path d="m3 13 9 5 9-5"></path>
-      <path d="m3 17 9 5 9-5"></path>
-    </symbol>
-    <symbol id="icon-check" viewBox="0 0 24 24">
-      <path d="m5 12.5 4.5 4.5L19 7.5"></path>
-    </symbol>
-    <symbol id="icon-search" viewBox="0 0 24 24">
-      <circle cx="11" cy="11" r="6.5"></circle>
-      <path d="m16 16 4.5 4.5"></path>
-    </symbol>
-    <symbol id="icon-wifi" viewBox="0 0 24 24">
-      <path d="M3.5 9a13 13 0 0 1 17 0"></path>
-      <path d="M6.5 12.5a8.5 8.5 0 0 1 11 0"></path>
-      <path d="M9.5 16a4 4 0 0 1 5 0"></path>
-      <circle cx="12" cy="19" r="0.9"></circle>
-    </symbol>
-    <symbol id="icon-keyboard" viewBox="0 0 24 24">
-      <rect x="2.5" y="6.5" width="19" height="11" rx="2"></rect>
-      <path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M6 13h.01M9.5 13h.01M13 13h.01M16.5 13h.01M8 16h8"></path>
-    </symbol>
+  <!-- Icon sprite (stroke icons, 24x24). Used as <svg><use href="#i-name"/></svg>. -->
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-logo" viewBox="0 0 24 24"><rect x="3" y="2" width="8" height="12" rx="2"/><rect x="13" y="2" width="8" height="12" rx="2"/><rect x="3" y="16" width="8" height="6" rx="2"/><rect x="13" y="16" width="8" height="6" rx="2"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></symbol>
+    <symbol id="i-phone-off" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M3 3l18 18"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0V8zM12 18v4"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-check-all" viewBox="0 0 24 24"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 3l14 9-14 9z"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M5 3v4M3 5h4M19 17v4M17 19h4"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8.5 12 2.5 2.5 4.5-5"/></symbol>
+    <symbol id="i-x-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/></symbol>
+    <symbol id="i-loader" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-user-plus" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M19 8v6M16 11h6"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></symbol>
+    <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9 17 4 12l5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></symbol>
+    <symbol id="i-thumbs" viewBox="0 0 24 24"><path d="M7 10v11"/><path d="M15 5.9 14 10h5.8a2 2 0 0 1 2 2.3l-1.4 7A2 2 0 0 1 18.4 21H7V10l4-8a3 3 0 0 1 4 3.9z"/></symbol>
+    <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></symbol>
+    <symbol id="i-flag" viewBox="0 0 24 24"><path d="M4 22V4"/><path d="M4 4h13l-2 4 2 4H4"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0"/><path d="M16 3.1a4 4 0 0 1 0 7.8M22 21a7 7 0 0 0-5-6.7"/></symbol>
+    <symbol id="i-coffee" viewBox="0 0 24 24"><path d="M17 8h1a4 4 0 0 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4z"/><path d="M6 2v2M10 2v2M14 2v2"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M12 14l4-4"/><path d="M3.3 19a10 10 0 1 1 17.4 0"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/></symbol>
+    <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-5-6-5M12 19h8"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></symbol>
+    <symbol id="i-swap" viewBox="0 0 24 24"><path d="M16 3l4 4-4 4"/><path d="M20 7H4"/><path d="M8 21l-4-4 4-4"/><path d="M4 17h16"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9 3h6M10 3v6L4.5 18.5A2 2 0 0 0 6.2 21h11.6a2 2 0 0 0 1.7-2.5L14 9V3"/><path d="M7 15h10"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13L22 12v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z"/></symbol>
   </svg>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" focusable="false">
-          <rect x="6" y="2.5" width="8.5" height="19" rx="2.2"></rect>
-          <path d="M8.8 6h2.9M8.8 18.5h2.9"></path>
-          <path d="M17.2 8a6 6 0 0 1 0 8M20 5.4a10 10 0 0 1 0 13.2"></path>
-        </svg>
-      </span>
-      <div class="brand-text">
-        <h1>
-          Phone Farm <span>Dashboard</span>
-          <span class="rack-version">RACK V2.4</span>
-        </h1>
-        <p>
-          <span id="rack-name">—</span>
-          <span class="dot-sep">•</span>
-          <span id="rack-host">—</span>
-          <span class="dot-sep">•</span>
-          <span><span id="rack-size">0</span> HP</span>
-          <span class="dot-sep">•</span>
-          <span id="rack-online">0 terhubung</span>
-        </p>
-      </div>
-    </div>
-    <div class="topbar-status" aria-label="Status koneksi">
-      <span id="conn-pill" class="pill pill-muted">0/0 terhubung</span>
-      <span class="pill pill-fps"><span class="fps-dot" aria-hidden="true"></span>60 FPS</span>
-    </div>
-    <div class="topbar-actions">
-      <button id="btn-connect" class="btn btn-primary" type="button">
-        <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-plug"></use></svg>
-        <span>Connect all</span>
-      </button>
-      <button id="btn-disconnect" class="btn btn-danger" type="button">
-        <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-power"></use></svg>
-        <span>Disconnect all</span>
-      </button>
-      <button id="btn-close-apps" class="btn btn-ghost" type="button"
-              title="Tutup Facebook/Instagram/Threads/X/TikTok di semua HP yang terhubung">
-        <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
-        <span>Close apps</span>
-      </button>
-      <button id="btn-console" class="btn btn-ghost" type="button"
-              title="Buka tampilan console V3: grid semua HP, pilih banyak HP, aksi massal">
-        <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-apps"></use></svg>
-        <span>Console V3</span>
-      </button>
-      <button id="btn-theme" class="btn btn-ghost theme-toggle" type="button"
-              title="Aktifkan mode terang" aria-label="Mode terang" aria-pressed="false">
-        <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-          <circle cx="12" cy="12" r="4"></circle>
-          <path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41"></path>
-        </svg>
-        <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-          <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5 7 7 0 1 0 20.5 14.5Z"></path>
-        </svg>
-      </button>
-      <button id="btn-refresh" class="btn btn-ghost btn-icon-only" type="button"
-              title="Refresh sekarang" aria-label="Refresh">
-        <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>
-      </button>
-      <span class="avatar" aria-hidden="true">AD</span>
-    </div>
-  </header>
 
-  <main class="layout">
-    <section class="stats" aria-label="Ringkasan" hidden>
-      <article class="stat">
-        <span class="stat-label">Connected</span>
-        <strong id="stat-connected" class="stat-value">0</strong>
-        <small id="stat-total" class="muted">dari 0</small>
-      </article>
-      <article class="stat">
-        <span class="stat-label">Running jobs</span>
-        <strong id="stat-running" class="stat-value">0</strong>
-        <small class="muted">diproses sekarang</small>
-      </article>
-      <article class="stat">
-        <span class="stat-label">Queued</span>
-        <strong id="stat-queued" class="stat-value">0</strong>
-        <small class="muted">menunggu worker</small>
-      </article>
-      <article class="stat stat-wide">
-        <span class="stat-label">Last job</span>
-        <strong id="stat-last" class="stat-value stat-value-small">Belum ada</strong>
-        <small class="muted">status job terakhir</small>
-      </article>
-    </section>
-
-    <div class="workspace">
-      <div class="workspace-main">
-        <section id="screen-panel" class="panel live-panel"
-                 aria-labelledby="screen-panel-title">
-          <header class="panel-header live-header">
-            <div class="live-ident">
-              <span id="screen-panel-status" class="pill pill-muted">Standby</span>
-              <h2 id="screen-panel-title">Live screen</h2>
-              <p id="screen-panel-subtitle" class="live-subtitle">Pilih device untuk mulai</p>
-            </div>
-            <div class="panel-tools">
-              <span id="screen-resolution" class="tool-readout">—</span>
-              <label class="screen-size-control" for="screen-size">
-                <span>Ukuran:</span>
-                <select id="screen-size" aria-label="Ukuran live screen">
-                  <option value="fit">Fit (Penuh)</option>
-                  <option value="compact">Kecil</option>
-                  <option value="medium">Sedang</option>
-                  <option value="large">Besar</option>
-                  <option value="actual">1:1 asli</option>
-                </select>
-              </label>
-              <button id="screen-snapshot" class="btn btn-ghost btn-icon-only"
-                      type="button" title="Simpan snapshot layar"
-                      aria-label="Simpan snapshot layar">
-                <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-camera"></use></svg>
-              </button>
-              <button id="screen-panel-retry" class="btn btn-ghost btn-small"
-                      type="button" disabled>
-                <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>
-                <span>Coba lagi</span>
-              </button>
-              <button id="screen-panel-close" class="btn btn-ghost btn-small"
-                      type="button">
-                <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-stop"></use></svg>
-                <span>Stop</span>
-              </button>
-            </div>
-          </header>
-          <div class="live-body">
-            <div class="live-screen-col">
-              <div class="phone-shell">
-                <span class="phone-notch" aria-hidden="true"></span>
-                <div class="phone-screen screen-frame live-frame">
-                  <img id="screen-panel-img" alt="Live screen device" hidden>
-                  <div id="screen-panel-empty" class="screen-empty">
-                    Pilih device dari daftar di bawah.
-                  </div>
-                </div>
-              </div>
-              <div class="phone-caption">
-                <span class="caption-dot" aria-hidden="true"></span>
-                <span id="screen-input-status">Klik = tap · drag = swipe</span>
-              </div>
-            </div>
-            <aside class="live-side">
-              <div class="live-meta">
-                <div class="meta-item">
-                  <span class="meta-label">Slot</span>
-                  <strong id="screen-panel-slot" class="meta-value">—</strong>
-                </div>
-                <div class="meta-item">
-                  <span class="meta-label">Device</span>
-                  <strong id="screen-panel-device" class="meta-value">—</strong>
-                </div>
-                <div class="meta-item">
-                  <span class="meta-label">Session</span>
-                  <strong id="screen-panel-session" class="meta-value">—</strong>
-                </div>
-                <div class="meta-item">
-                  <span class="meta-label">Port</span>
-                  <strong id="screen-panel-port" class="meta-value meta-accent">—</strong>
-                </div>
-                <div class="meta-item meta-item-wide">
-                  <span class="meta-label">Stream</span>
-                  <strong id="screen-panel-stream" class="meta-value">—</strong>
-                </div>
-              </div>
-              <div class="control-section">
-                <div class="section-head">
-                  <span>Navigasi fisik HP</span>
-                </div>
-                <div class="screen-keys">
-                  <button id="screen-back" class="btn btn-ghost btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-arrow-left"></use></svg>
-                    <span>Back</span>
-                  </button>
-                  <button id="screen-home" class="btn btn-ghost btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-home"></use></svg>
-                    <span>Home</span>
-                  </button>
-                  <button id="screen-enter" class="btn btn-ghost btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-corner-down-left"></use></svg>
-                    <span>Enter</span>
-                  </button>
-                  <button id="screen-mute" class="btn btn-ghost btn-small"
-                          type="button" aria-pressed="false" disabled
-                          title="Mute / unmute suara HP">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-volume"></use></svg>
-                    <span>Mute</span>
-                  </button>
-                </div>
-              </div>
-
-              <button id="screen-close-apps" class="btn btn-ghost btn-block screen-close"
-                      type="button" disabled
-                      title="Tutup aplikasi platform di HP ini">
-                <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
-                <span>Close apps di HP ini</span>
-              </button>
-
-              <div class="control-section">
-                <div class="section-head">
-                  <span>Input teks ADB cepat</span>
-                  <span class="section-note">Fokus pada field HP</span>
-                </div>
-                <div class="screen-text-row">
-                  <input id="screen-text" type="text" placeholder="Ketik teks ke HP…"
-                         autocomplete="off" spellcheck="false">
-                  <button id="screen-send-text" class="btn btn-small btn-primary"
-                          type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-send"></use></svg>
-                    <span>Kirim</span>
-                  </button>
-                </div>
-              </div>
-
-              <div class="live-note">
-                <svg class="live-note-icon" aria-hidden="true" focusable="false"><use href="#icon-info"></use></svg>
-                <p>
-                  Klik layar untuk tap, geser untuk swipe. Teks yang Anda kirim
-                  otomatis diinjeksi ke input teks yang aktif di HP.
-                </p>
-              </div>
-            </aside>
-          </div>
-        </section>
-        <section class="panel device-panel" aria-labelledby="device-panel-title">
-          <header class="panel-header device-header">
-            <div class="device-heading">
-              <h2 id="device-panel-title">Pilih device</h2>
-              <span id="live-strip-count" class="count-chip">0 slot · 0 online</span>
-            </div>
-            <div class="live-strip-nav">
-              <button id="live-strip-prev" class="btn btn-ghost btn-small"
-                      type="button" aria-label="Geser daftar device ke kiri">
-                <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-chevron-left"></use></svg>
-              </button>
-              <button id="live-strip-next" class="btn btn-ghost btn-small"
-                      type="button" aria-label="Geser daftar device ke kanan">
-                <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-chevron-right"></use></svg>
-              </button>
-            </div>
-          </header>
-          <div class="device-scroller">
-            <div id="live-device-list" class="live-device-list"
-                 aria-label="Daftar device untuk live"></div>
-            <button id="device-add-card" class="live-device-add" type="button">
-              <span class="live-device-add-icon" aria-hidden="true">
-                <svg class="btn-icon" focusable="false"><use href="#icon-plus"></use></svg>
-              </span>
-              <span>Tambah Slot Baru</span>
-            </button>
-          </div>
-        </section>
-      </div>
-      <section class="panel control-panel"
-               aria-label="Kontrol aksi, jobs, dan activity">
-        <header class="panel-header control-header">
-          <span class="control-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-terminal"></use></svg>
-          </span>
-          <h2>Control Panel</h2>
-          <span class="control-sub">setup · actions · jobs · logs</span>
-        </header>
-        <div class="accordion" id="control-accordion">
-          <section class="accordion-item is-open">
-            <button id="accordion-setup" class="accordion-toggle" type="button"
-                    aria-expanded="true" aria-controls="accordion-setup-body">
-              <span class="accordion-glyph" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-layers"></use></svg>
-              </span>
-              <span class="accordion-title">Setup rack</span>
-              <span id="setup-summary" class="accordion-meta">0 device</span>
-              <span class="accordion-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-chevron-down"></use></svg>
-              </span>
-            </button>
-            <div id="accordion-setup-body" class="accordion-body"
-                 role="region" aria-labelledby="accordion-setup">
-              <div class="rack-setup">
-                <p class="setup-intro">
-                  Colokkan HP, klik <strong>Scan ADB</strong>, lalu
-                  <strong>Simpan &amp; terapkan</strong>. Tidak perlu mengedit JSON.
-                  Scan memakai adb di komputer tempat dashboard berjalan.
-                </p>
-                <div class="setup-grid">
-                  <label for="setup-rack-name">Nama rack
-                    <input id="setup-rack-name" type="text" value="rack-01"
-                           autocomplete="off">
-                  </label>
-                  <label for="setup-host">Appium host
-                    <input id="setup-host" type="text" value="127.0.0.1"
-                           autocomplete="off" spellcheck="false">
-                  </label>
-                </div>
-                <div class="setup-toolbar">
-                  <button id="setup-scan" class="btn btn-ghost btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-scan"></use></svg>
-                    <span>Scan ADB</span>
-                  </button>
-                  <button id="setup-add" class="btn btn-ghost btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-plus"></use></svg>
-                    <span>Tambah device</span>
-                  </button>
-                  <button id="setup-save" class="btn btn-primary btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-save"></use></svg>
-                    <span>Simpan &amp; terapkan</span>
-                  </button>
-                </div>
-                <div class="setup-device-head" aria-hidden="true">
-                  <span>Slot</span><span>UDID / serial</span><span>Port</span><span></span>
-                </div>
-                <div id="setup-devices" class="setup-devices"></div>
-                <p id="setup-hint" class="hint">
-                  Disconnect semua device sebelum mengubah konfigurasi. Pastikan
-                  Appium sudah berjalan di host/port yang dipakai.
-                </p>
-              </div>
-            </div>
-          </section>
-          <section class="accordion-item">
-            <button id="accordion-action" class="accordion-toggle" type="button"
-                    aria-expanded="false" aria-controls="accordion-action-body">
-              <span class="accordion-glyph" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-play"></use></svg>
-              </span>
-              <span class="accordion-title">Run action</span>
-              <span class="accordion-meta">follow · post · comment · switch</span>
-              <span class="accordion-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-chevron-down"></use></svg>
-              </span>
-            </button>
-            <div id="accordion-action-body" class="accordion-body" hidden
-                 role="region" aria-labelledby="accordion-action">
-              <div class="quick-actions">
-                <p class="quick-label">Aksi cepat untuk perangkat aktif:</p>
-                <div class="quick-grid">
-                  <button type="button" class="btn btn-ghost btn-small quick-action"
-                          data-quick-action="follow">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-single"></use></svg>
-                    <span>+ Follow</span>
-                  </button>
-                  <button type="button" class="btn btn-ghost btn-small quick-action"
-                          data-quick-action="like">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-heart"></use></svg>
-                    <span>Like</span>
-                  </button>
-                  <button type="button" class="btn btn-ghost btn-small quick-action"
-                          data-quick-action="comment">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-send"></use></svg>
-                    <span>Comment</span>
-                  </button>
-                  <button type="button" class="btn btn-ghost btn-small quick-action"
-                          data-quick-action="live">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-play"></use></svg>
-                    <span>Watch Feed</span>
-                  </button>
-                  <label class="quick-duration" for="human-minutes">
-                    <span>Durasi</span>
-                    <select id="human-minutes"
-                            title="Durasi aktivitas manusia">
-                      <option value="5" selected>5 menit</option>
-                      <option value="10">10 menit</option>
-                      <option value="15">15 menit</option>
-                      <option value="30">30 menit</option>
-                      <option value="60">60 menit</option>
-                    </select>
-                  </label>
-                  <button type="button" class="btn btn-ghost btn-small quick-action"
-                          data-quick-action="human" id="quick-human"
-                          title="Scroll, tonton sebentar, back — lalu diam">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-activity"></use></svg>
-                    <span>Aktivitas manusia</span>
-                  </button>
-                </div>
-              </div>
-              <form id="action-form" class="action-form">
-                <label for="platform-select">Platform</label>
-                <select id="platform-select"></select>
-                <p id="platform-note" class="platform-note"></p>
-
-                <div class="mode-toggle" role="group" aria-label="Mode eksekusi">
-                  <button id="mode-single" class="btn btn-small is-active" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-single"></use></svg>
-                    <span>Single</span>
-                  </button>
-                  <button id="mode-bulk" class="btn btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-bulk"></use></svg>
-                    <span>Bulk</span>
-                  </button>
-                </div>
-
-                <label for="action-select">Action</label>
-                <select id="action-select">
-                  <option value="follow">Follow user</option>
-                  <option value="post">Create post</option>
-                  <option value="comment">Comment on post</option>
-                  <option value="like">Like post</option>
-                  <option value="save">Save / bookmark post</option>
-                </select>
-
-                <label for="target-select">Target</label>
-                <select id="target-select">
-                  <option value="all">All connected devices</option>
-                </select>
-
-                <label for="action-schedule">Jadwal (opsional)</label>
-                <input id="action-schedule" type="datetime-local">
-                <p class="hint">Kosongkan untuk menjalankan sekarang.</p>
-
-                <div id="bulk-fields" class="field" hidden>
-                  <label for="bulk-items">Items (satu per baris)</label>
-                  <textarea id="bulk-items" rows="6"
-                            placeholder="Satu item per baris"></textarea>
-                  <div class="bulk-options">
-                    <label for="bulk-interval">Jeda antar item (detik)</label>
-                    <input id="bulk-interval" type="number" min="0" max="300"
-                           step="0.5" value="0">
-                    <label for="bulk-retries">Retry item gagal</label>
-                    <input id="bulk-retries" type="number" min="0" max="5"
-                           step="1" value="0">
-                  </div>
-                  <label class="file-import" for="bulk-file">
-                    Import file (.txt/.csv)
-                    <input id="bulk-file" type="file"
-                           accept=".txt,.csv,text/plain,text/csv">
-                  </label>
-                  <p id="bulk-hint" class="hint">Satu username per baris.</p>
-                </div>
-
-                <div id="field-username-wrap" class="field">
-                  <label for="field-username">Username</label>
-                  <input id="field-username" type="text" placeholder="target.account"
-                         autocomplete="off" spellcheck="false">
-                </div>
-
-                <div id="field-account-wrap" class="field" hidden>
-                  <label for="field-account">Akun</label>
-                  <input id="field-account" type="text" value="next"
-                         placeholder="nama profil, atau next"
-                         autocomplete="off" spellcheck="false">
-                  <p class="hint">Isi <strong>next</strong> untuk akun yang paling
-                     lama tidak dipakai (rotasi semua profil), atau nama profil persis
-                     seperti di layar "Akun lainnya".</p>
-                </div>
-
-                <div id="field-url-wrap" class="field" hidden>
-                  <label for="field-url">Post URL</label>
-                  <input id="field-url" type="url"
-                         placeholder="https://www.facebook.com/... atau fb://post/123">
-                </div>
-
-                <div id="field-reason-wrap" class="field" hidden>
-                  <label for="field-reason">Reason</label>
-                  <select id="field-reason">
-                    <option value="under_18">Masalah yang melibatkan seseorang berusia di bawah 18 tahun</option>
-                    <option value="harassment">Perundungan (bullying), pelecehan, atau kekerasan</option>
-                    <option value="self_harm">Bunuh diri atau melukai diri sendiri</option>
-                    <option value="violence">Konten kekerasan, kebencian, atau mengganggu</option>
-                    <option value="illegal_goods">Menjual atau mempromosikan barang terlarang</option>
-                    <option value="nudity">Konten dewasa</option>
-                    <option value="false_information">Penipuan, penggelapan, atau informasi palsu</option>
-                    <option value="intellectual_property">Kekayaan intelektual</option>
-                    <option value="i_dont_like" selected>Saya tidak ingin melihat ini</option>
-                  </select>
-                  <p class="hint">Alasan yang dipilih harus tersedia di layar report Facebook HP tersebut.</p>
-                </div>
-
-                <div id="field-text-wrap" class="field">
-                  <label for="field-text" id="field-text-label">Text</label>
-                  <textarea id="field-text" rows="4" placeholder="Tulis teks…"></textarea>
-                  <div id="field-text-actions" class="field-actions">
-                    <span class="hint">Teks harian acak, bisa diedit sebelum dijalankan.</span>
-                    <button id="generate-post-text" class="btn btn-ghost btn-small" type="button"
-                            title="Isi dengan kata-kata harian acak">
-                      <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-sparkle"></use></svg>
-                      <span>Generate</span>
-                    </button>
-                  </div>
-                  <label id="field-text-random-wrap" class="check-row" for="field-text-random">
-                    <input id="field-text-random" type="checkbox">
-                    <span>Teks acak berbeda per HP
-                      <small>Tiap HP dapat teks harian sendiri saat aksi dijalankan.</small>
-                    </span>
-                  </label>
-                </div>
-
-                <button id="action-submit" class="btn btn-primary btn-block" type="submit">
-                  <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-play"></use></svg>
-                  <span>Jalankan</span>
-                </button>
-                <p id="action-hint" class="hint">
-                  Aksi berjalan di background; pantau panel Activity.
-                </p>
-              </form>
-            </div>
-          </section>
-          <section class="accordion-item">
-            <button id="accordion-campaign" class="accordion-toggle" type="button"
-                    aria-expanded="false" aria-controls="accordion-campaign-body">
-              <span class="accordion-glyph" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-send"></use></svg>
-              </span>
-              <span class="accordion-title">Campaign</span>
-              <span class="accordion-meta">post ke beberapa platform</span>
-              <span class="accordion-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-chevron-down"></use></svg>
-              </span>
-            </button>
-            <div id="accordion-campaign-body" class="accordion-body" hidden
-                 role="region" aria-labelledby="accordion-campaign">
-              <div class="campaign-form">
-                <label for="campaign-text">Teks post</label>
-                <textarea id="campaign-text" rows="4"
-                          placeholder="Teks yang dikirim ke semua platform terpilih…"></textarea>
-                <div class="field-actions">
-                  <span class="hint">Teks harian acak, bisa diedit.</span>
-                  <button id="generate-campaign-text" class="btn btn-ghost btn-small" type="button"
-                          title="Isi dengan kata-kata harian acak">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-sparkle"></use></svg>
-                    <span>Generate</span>
-                  </button>
-                </div>
-
-                <label for="campaign-target">Target</label>
-                <select id="campaign-target">
-                  <option value="all">All connected devices</option>
-                </select>
-
-                <span class="campaign-label">Platform tujuan</span>
-                <div id="campaign-platforms" class="campaign-platforms"></div>
-
-                <label for="campaign-interval">Jeda antar platform (detik)</label>
-                <input id="campaign-interval" type="number" min="0" max="300"
-                       step="0.5" value="5">
-
-                <label for="campaign-schedule">Jadwal (opsional)</label>
-                <input id="campaign-schedule" type="datetime-local">
-
-                <button id="campaign-submit" class="btn btn-primary btn-block" type="button">
-                  <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-send"></use></svg>
-                  <span>Jalankan campaign</span>
-                </button>
-                <p id="campaign-hint" class="hint">
-                  Hanya platform yang mendukung text post yang bisa dipilih.
-                </p>
-              </div>
-            </div>
-          </section>
-          <section class="accordion-item">
-            <button id="accordion-automation" class="accordion-toggle" type="button"
-                    aria-expanded="false" aria-controls="accordion-automation-body">
-              <span class="accordion-glyph" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-activity"></use></svg>
-              </span>
-              <span class="accordion-title">Automation</span>
-              <span class="accordion-meta">limits · health · analytics</span>
-              <span class="accordion-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-chevron-down"></use></svg>
-              </span>
-            </button>
-            <div id="accordion-automation-body" class="accordion-body" hidden
-                 role="region" aria-labelledby="accordion-automation">
-              <div class="automation-form">
-                <p class="setup-intro">
-                  Batas harian dihitung per device dan per platform. Isi
-                  <strong>0</strong> untuk memblokir aksi tersebut.
-                </p>
-                <div class="limit-grid">
-                  <label for="limit-follow">Follow
-                    <input id="limit-follow" type="number" min="0" max="10000">
-                  </label>
-                  <label for="limit-post">Post
-                    <input id="limit-post" type="number" min="0" max="10000">
-                  </label>
-                  <label for="limit-comment">Comment
-                    <input id="limit-comment" type="number" min="0" max="10000">
-                  </label>
-                  <label for="limit-like">Like
-                    <input id="limit-like" type="number" min="0" max="10000">
-                  </label>
-                  <label for="limit-save">Save
-                    <input id="limit-save" type="number" min="0" max="10000">
-                  </label>
-                  <label for="limit-report">Report
-                    <input id="limit-report" type="number" min="0" max="10000">
-                  </label>
-                </div>
-                <div class="setup-toolbar">
-                  <button id="limits-save" class="btn btn-primary btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-save"></use></svg>
-                    <span>Simpan batas</span>
-                  </button>
-                  <button id="limits-reset" class="btn btn-ghost btn-small" type="button"
-                          title="Reset pemakaian limit hari ini">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>
-                    <span>Reset limit</span>
-                  </button>
-                  <button id="health-check" class="btn btn-ghost btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-activity"></use></svg>
-                    <span>Health check</span>
-                  </button>
-                  <button id="notify-enable" class="btn btn-ghost btn-small" type="button">
-                    <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-bell"></use></svg>
-                    <span>Aktifkan notifikasi</span>
-                  </button>
-                </div>
-                <div class="analytics-summary">
-                  <span>Hari ini</span>
-                  <strong id="analytics-ok">0</strong> ok
-                  <strong id="analytics-failed">0</strong> gagal
-                </div>
-                <div id="analytics-detail" class="analytics-detail"></div>
-                <p id="automation-hint" class="hint">
-                  Health check memeriksa apakah Appium masih bisa mengakses device.
-                </p>
-              </div>
-            </div>
-          </section>
-          <section class="accordion-item">
-            <button id="accordion-jobs" class="accordion-toggle" type="button"
-                    aria-expanded="false" aria-controls="accordion-jobs-body">
-              <span class="accordion-glyph" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false">
-                  <path d="M8 6h12M8 12h12M8 18h12"></path>
-                  <path d="M4 6h.01M4 12h.01M4 18h.01"></path>
-                </svg>
-              </span>
-              <span class="accordion-title">Jobs</span>
-              <span class="accordion-meta">10 terakhir</span>
-              <span class="accordion-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-chevron-down"></use></svg>
-              </span>
-            </button>
-            <div id="accordion-jobs-body" class="accordion-body" hidden
-                 role="region" aria-labelledby="accordion-jobs">
-              <ul id="jobs-list" class="jobs">
-                <li class="empty">Belum ada job.</li>
-              </ul>
-            </div>
-          </section>
-          <section class="accordion-item">
-            <button id="accordion-activity" class="accordion-toggle" type="button"
-                    aria-expanded="false" aria-controls="accordion-activity-body">
-              <span class="accordion-glyph" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-activity"></use></svg>
-              </span>
-              <span class="accordion-title">Activity stream</span>
-              <span class="accordion-meta activity-meta">
-                <span class="live-dot" aria-hidden="true"></span>real-time log
-              </span>
-              <span class="accordion-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><use href="#icon-chevron-down"></use></svg>
-              </span>
-            </button>
-            <div id="accordion-activity-body" class="accordion-body" hidden
-                 role="region" aria-labelledby="accordion-activity">
-              <div class="accordion-tools">
-                <button id="log-pause" class="btn btn-ghost btn-small" type="button"
-                        data-paused="false">
-                  <svg class="btn-icon" data-icon="pause" aria-hidden="true" focusable="false"><use href="#icon-pause"></use></svg>
-                  <svg class="btn-icon" data-icon="play" aria-hidden="true" focusable="false"><use href="#icon-play"></use></svg>
-                  <span id="log-pause-label">Pause</span>
-                </button>
-                <button id="log-clear" class="btn btn-ghost btn-small" type="button">
-                  <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-trash"></use></svg>
-                  <span>Clear</span>
-                </button>
-              </div>
-              <ul id="logs-list" class="logs">
-                <li class="empty">Menunggu aktivitas…</li>
-              </ul>
-            </div>
-          </section>
-        </div>
-      </section>
-    </div>
-  </main>
-
-  <div id="console" class="console" hidden aria-label="Console view V3">
-    <button id="console-side-backdrop" class="console-side-backdrop" type="button"
-            aria-label="Tutup panel samping" hidden></button>
-    <aside class="console-side" aria-label="Navigasi console">
-      <div class="console-brand">
-        <span class="console-logo" aria-hidden="true">
-          <svg viewBox="0 0 24 24" focusable="false">
-            <rect x="6" y="2.5" width="8.5" height="19" rx="2.2"></rect>
-            <path d="M8.8 6h2.9M8.8 18.5h2.9"></path>
-            <path d="M17.2 8a6 6 0 0 1 0 8M20 5.4a10 10 0 0 1 0 13.2"></path>
-          </svg>
-        </span>
-        <div class="console-brand-text">
+  <div class="shell">
+    <aside class="side">
+      <div class="brand">
+        <span class="logo" aria-hidden="true"><svg class="ico"><use href="#i-logo"/></svg></span>
+        <div>
           <strong>PhoneFarm</strong>
-          <span id="console-summary">—</span>
+          <small id="summary">Memuat…</small>
         </div>
-        <span id="console-online-dot" class="dot dot-off" aria-hidden="true"></span>
       </div>
 
-      <div class="console-side-scroll">
-        <div class="console-switches">
-          <label class="console-switch" for="console-preview">
-            <span>Live preview</span>
-            <input id="console-preview" type="checkbox" checked>
-            <span class="console-track" aria-hidden="true"><span></span></span>
-          </label>
-          <label class="console-switch" for="console-lowband">
-            <span>Low bandwidth</span>
-            <input id="console-lowband" type="checkbox">
-            <span class="console-track" aria-hidden="true"><span></span></span>
-          </label>
+      <nav class="nav" aria-label="Menu">
+        <button class="nav-item active" type="button" data-view="devices">
+          <svg class="ico"><use href="#i-grid"/></svg><span>Perangkat</span>
+        </button>
+        <button class="nav-item" type="button" data-view="activity">
+          <svg class="ico"><use href="#i-activity"/></svg><span>Aktivitas</span>
+          <span id="nav-activity-count" class="nav-badge" hidden>0</span>
+        </button>
+        <button class="nav-item" type="button" data-view="advanced">
+          <svg class="ico"><use href="#i-sliders"/></svg><span>Lanjutan</span>
+        </button>
+      </nav>
+
+      <div class="side-foot">
+        <div class="conn-card">
+          <div class="conn-head">
+            <span class="section-title">Koneksi</span>
+            <span id="online-count" class="conn-count">0/0</span>
+          </div>
+          <div class="meter"><span id="online-meter" style="width:0%"></span></div>
+          <div id="health-line" class="health-line"></div>
         </div>
-
-        <section class="console-section" aria-label="Filter device">
-          <div class="console-label">Devices</div>
-          <button type="button" class="console-group is-active" data-console-filter="all">
-            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-apps"></use></svg>
-            <span class="console-group-name">All devices</span>
-            <span id="console-count-all" class="console-count">0</span>
-          </button>
-          <div id="console-slots" class="console-slots" aria-label="Nomor HP"></div>
-          <button type="button" class="console-group" data-console-filter="online">
-            <span class="console-status-dot dot-on" aria-hidden="true"></span>
-            <span class="console-group-name">Online</span>
-            <span id="console-count-online" class="console-count">0</span>
-          </button>
-          <button type="button" class="console-group" data-console-filter="offline">
-            <span class="console-status-dot dot-off" aria-hidden="true"></span>
-            <span class="console-group-name">Offline</span>
-            <span id="console-count-offline" class="console-count">0</span>
-          </button>
-          <button type="button" class="console-group" data-console-filter="muted">
-            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-volume-off"></use></svg>
-            <span class="console-group-name">Muted</span>
-            <span id="console-count-muted" class="console-count">0</span>
-          </button>
-          <p class="console-tip">Klik nomor untuk fokus ke satu HP.</p>
-        </section>
-
-        <section class="console-section" aria-label="Koneksi">
-          <div class="console-label">Connect</div>
-          <button type="button" class="console-link" data-console-cmd="connect">
-            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-plug"></use></svg>
-            <span>Connect all</span>
-          </button>
-          <button type="button" class="console-link" data-console-cmd="disconnect">
-            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-power"></use></svg>
-            <span>Disconnect all</span>
-          </button>
-          <button type="button" class="console-link" id="console-setup">
-            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-plus"></use></svg>
-            <span>Add USB phones</span>
-          </button>
-          <button type="button" class="console-link" data-console-filter="online">
-            <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-wifi"></use></svg>
-            <span>Connected phones</span>
-          </button>
-        </section>
-      </div>
-
-      <div class="console-side-footer">
-        <button type="button" class="console-link" id="console-theme">
-          <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-sparkle"></use></svg>
-          <span id="console-theme-label">Light mode</span>
+        <button id="connect-all" class="btn block primary" type="button">
+          <svg class="ico"><use href="#i-plug"/></svg><span>Connect semua</span>
         </button>
-        <button type="button" class="console-link" id="console-help">
-          <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-info"></use></svg>
-          <span>Help &amp; shortcuts</span>
+        <button id="disconnect-all" class="btn block ghost" type="button">
+          <svg class="ico"><use href="#i-power"/></svg><span>Putus semua</span>
         </button>
-        <button type="button" class="console-link console-v2-link" id="console-v2">
-          <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-layers"></use></svg>
-          <span>Classic dashboard (V2)</span>
+        <button id="theme-toggle" class="btn block ghost small" type="button" title="Ganti tema">
+          <svg class="ico"><use href="#i-monitor"/></svg><span>Tema: otomatis</span>
         </button>
       </div>
     </aside>
 
-    <section class="console-main" aria-label="Grid HP">
-      <header class="console-toolbar">
-        <button id="console-menu" class="console-menu-btn" type="button"
-                aria-label="Buka panel samping">
-          <svg class="console-glyph" aria-hidden="true" focusable="false"><use href="#icon-apps"></use></svg>
-        </button>
-        <div class="console-tools" role="toolbar" aria-label="Aksi cepat">
-          <button type="button" class="console-tool" data-console-key="home" title="Kirim Home ke HP terpilih">
-            <svg aria-hidden="true" focusable="false"><use href="#icon-home"></use></svg>
-            <span>Home</span>
-          </button>
-          <button type="button" class="console-tool" data-console-key="back" title="Kirim Back ke HP terpilih">
-            <svg aria-hidden="true" focusable="false"><use href="#icon-arrow-left"></use></svg>
-            <span>Back</span>
-          </button>
-          <button type="button" class="console-tool" data-console-key="enter" title="Kirim Enter ke HP terpilih">
-            <svg aria-hidden="true" focusable="false"><use href="#icon-corner-down-left"></use></svg>
-            <span>Enter</span>
-          </button>
-          <button type="button" class="console-tool" data-console-action="text" title="Kirim teks ke HP terpilih">
-            <svg aria-hidden="true" focusable="false"><use href="#icon-keyboard"></use></svg>
-            <span>Text</span>
-          </button>
-          <button type="button" class="console-tool" data-console-action="snapshot" title="Simpan screenshot HP terpilih">
-            <svg aria-hidden="true" focusable="false"><use href="#icon-camera"></use></svg>
-            <span>Screenshot</span>
-          </button>
-          <button type="button" class="console-tool" data-console-action="mute" title="Mute / unmute suara HP terpilih">
-            <svg aria-hidden="true" focusable="false"><use href="#icon-volume"></use></svg>
-            <span>Mute</span>
-          </button>
-          <button type="button" class="console-tool" data-console-action="close-apps" title="Tutup aplikasi platform di HP terpilih">
-            <svg aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
-            <span>Close apps</span>
-          </button>
-          <span class="console-tools-sep" aria-hidden="true"></span>
-          <button type="button" class="console-tool" data-console-action="connect" title="Connect HP terpilih">
-            <svg aria-hidden="true" focusable="false"><use href="#icon-plug"></use></svg>
-            <span>Connect</span>
-          </button>
-          <button type="button" class="console-tool" data-console-action="disconnect" title="Disconnect semua HP">
-            <svg aria-hidden="true" focusable="false"><use href="#icon-power"></use></svg>
-            <span>Off</span>
-          </button>
+    <main class="main">
+      <header class="toolbar">
+        <div class="search-wrap">
+          <svg class="ico"><use href="#i-search"/></svg>
+          <input id="search" class="search" type="search" placeholder="Cari perangkat…" aria-label="Cari perangkat">
         </div>
-        <label class="console-search" for="console-search">
-          <svg aria-hidden="true" focusable="false"><use href="#icon-search"></use></svg>
-          <input id="console-search" type="search" placeholder="Find device…"
-                 autocomplete="off" spellcheck="false">
+        <span id="selected-count" class="chip">0 dipilih</span>
+        <button id="select-online" class="btn small" type="button">
+          <svg class="ico"><use href="#i-check-all"/></svg><span>Pilih semua online</span>
+        </button>
+        <button id="clear-selection" class="btn small ghost" type="button">
+          <svg class="ico"><use href="#i-x"/></svg><span>Kosongkan</span>
+        </button>
+        <label class="size" title="Ukuran tile">
+          <svg class="ico"><use href="#i-maximize"/></svg>
+          <input id="tile-size" type="range" min="160" max="420" value="240" aria-label="Ukuran tile">
         </label>
+        <button id="open-action" class="btn primary glow" type="button">
+          <svg class="ico"><use href="#i-zap"/></svg><span>Aksi</span>
+        </button>
       </header>
 
-      <div class="console-selection">
-        <strong id="console-selected">0 selected</strong>
-        <button type="button" id="console-select-online" class="console-sel-btn">Select all online</button>
-        <button type="button" id="console-invert" class="console-sel-btn">Invert</button>
-        <button type="button" id="console-clear" class="console-sel-btn">Clear</button>
-        <span id="console-selection-hint" class="console-selection-hint">
-          Tanpa pilihan, aksi berlaku ke semua HP online.
-        </span>
-        <label class="console-tile-size" for="console-tile-size">
-          <span>Tile size</span>
-          <input id="console-tile-size" type="range" min="110" max="300" step="6" value="120">
+      <div id="banner" class="banner" role="alert" hidden></div>
+      <div id="device-banner" class="notice" hidden></div>
+
+      <section id="view-devices" class="view">
+        <div id="grid" class="grid"></div>
+        <div id="grid-empty" class="empty" hidden>
+          <svg class="ico big"><use href="#i-search"/></svg>
+          <p>Tidak ada perangkat yang cocok dengan pencarian.</p>
+        </div>
+      </section>
+
+      <section id="view-activity" class="view" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <span class="panel-icon"><svg class="ico"><use href="#i-activity"/></svg></span>
+            <div>
+              <h2>Aktivitas</h2>
+              <p class="muted">Job terbaru dan hasilnya.</p>
+            </div>
+          </div>
+          <ul id="jobs" class="jobs"></ul>
+          <details class="log-wrap">
+            <summary><svg class="ico"><use href="#i-terminal"/></svg><span>Log</span></summary>
+            <pre id="log" class="log"></pre>
+          </details>
+        </div>
+      </section>
+
+      <section id="view-advanced" class="view" hidden>
+        <div class="cards">
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-icon"><svg class="ico"><use href="#i-coffee"/></svg></span>
+              <div>
+                <h2>Aktivitas manusia</h2>
+                <p class="muted">Scroll dan tonton sebentar di perangkat yang dipilih, lalu kembali ke layar awal.</p>
+              </div>
+            </div>
+            <div class="row">
+              <label class="inline">Durasi
+                <select id="human-minutes">
+                  <option value="5">5 menit</option>
+                  <option value="10">10 menit</option>
+                  <option value="15">15 menit</option>
+                  <option value="30">30 menit</option>
+                  <option value="60" selected>60 menit</option>
+                </select>
+              </label>
+              <button id="human-start" class="btn primary" type="button">
+                <svg class="ico"><use href="#i-play"/></svg><span>Mulai</span>
+              </button>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-icon"><svg class="ico"><use href="#i-gauge"/></svg></span>
+              <div>
+                <h2>Batas harian</h2>
+                <p class="muted">Pemakaian hari ini per jenis aksi.</p>
+              </div>
+            </div>
+            <ul id="limits" class="limits"></ul>
+            <button id="limits-reset" class="btn ghost" type="button">
+              <svg class="ico"><use href="#i-refresh"/></svg><span>Reset pemakaian hari ini</span>
+            </button>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-icon"><svg class="ico"><use href="#i-users"/></svg></span>
+              <div>
+                <h2>Akun Facebook</h2>
+                <p class="muted">Lihat akun yang sedang login di tiap HP. Hanya membaca, tidak mengganti akun.</p>
+              </div>
+            </div>
+            <ul id="account-list" class="account-list"></ul>
+            <button id="account-check" class="btn primary" type="button">
+              <svg class="ico"><use href="#i-user"/></svg><span>Cek akun</span>
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside id="drawer" class="drawer" hidden aria-label="Aksi">
+      <div class="drawer-head">
+        <div class="drawer-title">
+          <span class="panel-icon accent"><svg class="ico"><use href="#i-zap"/></svg></span>
+          <h2>Aksi</h2>
+        </div>
+        <button id="close-drawer" class="icon-btn" type="button" aria-label="Tutup">
+          <svg class="ico"><use href="#i-x"/></svg>
+        </button>
+      </div>
+      <p id="target-note" class="target-note"></p>
+      <form id="action-form" class="form">
+        <label>Platform
+          <select id="platform"></select>
         </label>
-      </div>
-
-      <div class="console-grid-wrap">
-        <div id="console-grid" class="console-grid" role="list"></div>
-        <p id="console-empty" class="console-empty" hidden>
-          Tidak ada HP yang cocok dengan filter/pencarian.
-        </p>
-      </div>
-    </section>
-  </div>
-
-  <div id="console-live" class="console-live" hidden role="dialog" aria-modal="true"
-       aria-labelledby="console-live-title">
-    <button type="button" class="console-live-backdrop" data-console-live-close
-            aria-label="Tutup tampilan HP"></button>
-    <div class="console-live-card">
-      <header class="console-live-head">
-        <div class="console-live-ident">
-          <strong id="console-live-title">—</strong>
-          <small id="console-live-sub">—</small>
+        <div>
+          <span class="field-label">Aksi</span>
+          <div id="action-chips" class="action-chips" role="radiogroup" aria-label="Aksi"></div>
+          <select id="action" class="visually-hidden" tabindex="-1" aria-hidden="true"></select>
         </div>
-        <span id="console-live-status" class="pill pill-muted">—</span>
-        <button type="button" class="btn btn-ghost btn-icon-only" data-console-live-close
-                aria-label="Tutup tampilan HP">
-          <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
+        <div id="fields" class="fields"></div>
+        <label class="check switch">
+          <input id="bulk-toggle" type="checkbox">
+          <span class="track"><span class="thumb"></span></span>
+          <span>Banyak item (satu per baris)</span>
+        </label>
+        <label id="bulk-wrap" hidden>Item
+          <textarea id="bulk-items" rows="6" placeholder="Satu item per baris"></textarea>
+        </label>
+        <div id="bulk-preview" class="bulk-preview" hidden></div>
+        <label id="dry-run-wrap" class="check switch test-switch" hidden>
+          <input id="dry-run-toggle" type="checkbox">
+          <span class="track"><span class="thumb"></span></span>
+          <span><strong>Uji tanpa kirim</strong><small>Teks diketik dan dicek di HP, lalu dihapus. Tidak ada yang terkirim.</small></span>
+        </label>
+        <p id="hint" class="hint" aria-live="polite"></p>
+        <button id="submit" class="btn primary block big glow" type="submit">
+          <svg class="ico"><use href="#i-play"/></svg><span>Jalankan</span>
         </button>
-      </header>
-      <div class="console-live-body">
-        <div class="console-live-frame" id="console-live-frame">
-          <img id="console-live-img" alt="Live screen" hidden>
-          <div id="console-live-empty" class="console-live-empty">Menghubungkan…</div>
-        </div>
-        <aside class="console-live-side">
-          <div class="console-live-keys">
-            <button type="button" class="btn btn-ghost btn-small" id="console-live-back">
-              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-arrow-left"></use></svg>
-              <span>Back</span>
-            </button>
-            <button type="button" class="btn btn-ghost btn-small" id="console-live-home">
-              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-home"></use></svg>
-              <span>Home</span>
-            </button>
-            <button type="button" class="btn btn-ghost btn-small" id="console-live-enter">
-              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-corner-down-left"></use></svg>
-              <span>Enter</span>
-            </button>
-          </div>
-          <label class="console-live-label" for="console-live-text">Kirim teks</label>
-          <div class="console-live-text">
-            <input id="console-live-text" type="text" placeholder="Ketik teks ke HP…"
-                   autocomplete="off" spellcheck="false">
-            <button type="button" class="btn btn-small btn-primary" id="console-live-send">
-              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-send"></use></svg>
-              <span>Kirim</span>
-            </button>
-          </div>
-          <div class="console-live-actions">
-            <button type="button" class="btn btn-ghost btn-small" id="console-live-mute">
-              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-volume"></use></svg>
-              <span>Mute</span>
-            </button>
-            <button type="button" class="btn btn-ghost btn-small" id="console-live-closeapps">
-              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
-              <span>Close apps</span>
-            </button>
-            <button type="button" class="btn btn-ghost btn-small" id="console-live-snapshot">
-              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-camera"></use></svg>
-              <span>Snapshot</span>
-            </button>
-          </div>
-          <p class="console-tip">Klik layar = tap · geser = swipe.</p>
-        </aside>
+      </form>
+    </aside>
+  </div>
+
+  <div id="confirm-modal" class="modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div class="modal-head">
+        <span id="confirm-icon" class="panel-icon"><svg class="ico"><use href="#i-alert"/></svg></span>
+        <h2 id="confirm-title">Yakin?</h2>
+      </div>
+      <div id="confirm-body" class="modal-body"></div>
+      <div class="modal-actions">
+        <button id="confirm-cancel" class="btn ghost" type="button">Batal</button>
+        <button id="confirm-ok" class="btn primary" type="button">Lanjutkan</button>
       </div>
     </div>
   </div>
 
-  <div id="console-text-modal" class="console-modal" hidden role="dialog" aria-modal="true"
-       aria-labelledby="console-text-title">
-    <button type="button" class="console-modal-backdrop" data-console-text-close
-            aria-label="Tutup"></button>
-    <div class="console-modal-card">
-      <header class="console-modal-head">
-        <strong id="console-text-title">Kirim teks</strong>
-        <button type="button" class="btn btn-ghost btn-icon-only" data-console-text-close
-                aria-label="Tutup">
-          <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
+  <div id="live-modal" class="modal live" hidden>
+    <div class="live-card" role="dialog" aria-modal="true" aria-labelledby="live-title">
+      <div class="modal-head">
+        <span class="panel-icon"><svg class="ico"><use href="#i-phone"/></svg></span>
+        <div class="live-meta">
+          <h2 id="live-title">Layar</h2>
+          <small id="live-sub" class="muted"></small>
+        </div>
+        <button id="live-close" class="icon-btn" type="button" aria-label="Tutup">
+          <svg class="ico"><use href="#i-x"/></svg>
         </button>
-      </header>
-      <label class="console-live-label" for="console-text-input">Teks</label>
-      <textarea id="console-text-input" rows="4" placeholder="Teks yang diketik ke HP terpilih…"></textarea>
-      <p id="console-text-hint" class="console-tip">—</p>
-      <button type="button" class="btn btn-primary btn-block" id="console-text-send">
-        <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-send"></use></svg>
-        <span>Kirim</span>
-      </button>
+      </div>
+      <div class="live-screen"><img id="live-img" alt="Layar HP langsung"></div>
     </div>
   </div>
 
-  <div id="console-help-modal" class="console-modal" hidden role="dialog" aria-modal="true"
-       aria-labelledby="console-help-title">
-    <button type="button" class="console-modal-backdrop" data-console-help-close
-            aria-label="Tutup"></button>
-    <div class="console-modal-card console-help-card">
-      <header class="console-modal-head">
-        <strong id="console-help-title">Help &amp; shortcuts</strong>
-        <button type="button" class="btn btn-ghost btn-icon-only" data-console-help-close
-                aria-label="Tutup">
-          <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg>
-        </button>
-      </header>
-      <ul class="console-help-list">
-        <li>Klik layar HP untuk membuka tampilan besar (tap, swipe, ketik).</li>
-        <li>Klik kotak centang di pojok tile untuk memilih HP.</li>
-        <li>Tanpa pilihan, tombol toolbar berlaku ke semua HP online.</li>
-        <li><b>Select all online</b> / <b>Invert</b> / <b>Clear</b> mengatur pilihan.</li>
-        <li>Filter <b>Online</b>, <b>Offline</b>, <b>Muted</b>, nomor HP, atau kolom pencarian.</li>
-        <li>Matikan <b>Live preview</b> atau aktifkan <b>Low bandwidth</b> bila HP banyak.</li>
-        <li><b>Esc</b> menutup tampilan besar; <b>V2</b> kembali ke dashboard klasik.</li>
-      </ul>
-    </div>
-  </div>
-
-  <footer class="footer">
-    <div class="footer-group">
-      <span class="footer-item">
-        <span class="dot dot-on" id="footer-dot" aria-hidden="true"></span>
-        ADB Server: <strong id="footer-adb">Running</strong>
-      </span>
-      <span class="footer-item">Latensi: <strong id="footer-latency">—</strong></span>
-      <span class="footer-item">CPU Usage: <strong id="footer-cpu">—</strong></span>
-    </div>
-    <div class="footer-group footer-right">
-      <span class="footer-item">Device ID: <strong id="footer-device">—</strong></span>
-      <span class="footer-item">Screen: <strong id="footer-screen">—</strong></span>
-      <span class="footer-item" id="server-clock">—</span>
-    </div>
-  </footer>
-
-  <div id="toasts" class="toasts" aria-live="polite" aria-label="Notifikasi"></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>

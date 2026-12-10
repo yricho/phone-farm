@@ -485,6 +485,43 @@ class SocialMediaBotTests(unittest.TestCase):
         self.assertEqual(len(self.bot), 0)
 
 
+class SessionRecoveryTests(unittest.TestCase):
+    def test_session_lost_errors_are_recognised(self):
+        import errors
+
+        self.assertTrue(errors.is_session_lost(Exception(
+            "Message: A session is either terminated or not started")))
+        self.assertTrue(errors.is_session_lost(Exception("invalid session id")))
+        self.assertFalse(errors.is_session_lost(Exception("element not found")))
+
+    def test_dead_session_is_reconnected_before_use(self):
+        class DeadDriver:
+            @property
+            def current_activity(self):
+                raise Exception("invalid session id: A session is either terminated or not started")
+
+        fresh = object()
+        bot = smb.SocialMediaBot(host="127.0.0.1")
+        with mock.patch.object(bot, "get_driver", return_value=DeadDriver()), \
+                mock.patch.object(bot, "reconnect_device", return_value=fresh) as reconnect:
+            driver = bot.ensure_session("DEV1")
+
+        self.assertIs(driver, fresh)
+        reconnect.assert_called_once_with("DEV1")
+
+    def test_live_session_is_kept(self):
+        class LiveDriver:
+            current_activity = ".LoginActivity"
+
+        live = LiveDriver()
+        bot = smb.SocialMediaBot(host="127.0.0.1")
+        with mock.patch.object(bot, "get_driver", return_value=live), \
+                mock.patch.object(bot, "reconnect_device") as reconnect:
+            self.assertIs(bot.ensure_session("DEV1"), live)
+
+        reconnect.assert_not_called()
+
+
 class FastModeTests(unittest.TestCase):
     """Fast mode capabilities and action delay tuning."""
 

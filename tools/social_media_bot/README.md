@@ -592,6 +592,46 @@ ada di pesan error), atau dump manual hierarki layarnya dengan `dump_ui.py`
 (lihat bagian **Dump UI**), lalu sesuaikan locator berdasarkan
 `class`/`text`/`content-desc` yang muncul.
 
+### Teks postingan dengan AI (OpenRouter)
+
+Panel **Aksi** punya tombol **Buat teks dengan AI** saat aksi *Posting teks*
+dipilih. Tombol itu meminta satu status singkat berbahasa Indonesia ke model
+gratis OpenRouter, lalu mengisi kolom Teks. Teks bisa diedit sebelum
+**Jalankan**.
+
+1. Buat API key di <https://openrouter.ai/keys>.
+2. Isi variabel lingkungan sebelum menjalankan dashboard (jangan lewat argumen
+   command line, karena bisa terlihat di daftar proses):
+
+   ```bash
+   # macOS/Linux
+   export OPENROUTER_API_KEY="sk-or-..."
+   ./start-dashboard.sh
+   ```
+
+   ```powershell
+   # Windows PowerShell
+   $env:OPENROUTER_API_KEY = "sk-or-..."
+   .\start-dashboard.bat
+   ```
+
+3. Atau simpan key di file `openrouter.key` di folder ini (sudah diabaikan
+   git); variabel lingkungan tetap didahulukan jika keduanya ada.
+4. Saat start, konsol menulis
+   `AI teks aktif (model google/gemma-4-31b-it:free, key dari ...)`.
+
+Model default `google/gemma-4-31b-it:free` menghasilkan Bahasa Indonesia yang
+lebih konsisten. Jika model itu sedang dibatasi (HTTP 429) atau sudah tidak
+tersedia (404), bot mencoba sekali lagi dengan `openrouter/free`, router
+OpenRouter yang memilih model gratis lain. Model bisa diganti dengan
+`OPENROUTER_MODEL` atau `--openrouter-model`.
+
+API: `POST /api/ai/post-text` dengan `{"topic": "kopi pagi", "count": 3}`
+(topik opsional, `count` 1–5, default 1) → `{"text": "...", "texts": [...],
+"model": "...", "fallback": false}`. Beberapa versi diminta dalam satu request;
+`fallback: true` berarti teks ditulis model cadangan. Kode 503 berarti key belum
+diisi, 502 berarti OpenRouter menolak atau gagal (pesannya menjelaskan sebabnya).
+
 ## Komentari postingan Facebook
 
 `comment_on_post(driver, target_url, comment_text)` membuka link postingan
@@ -1065,6 +1105,32 @@ default otomatis (0.3 detik untuk frame adb/MJPEG, 1 detik untuk screenshot
 Appium) dan bisa diatur lewat `--stream-interval` (clamp 0.3–10 detik). Frame
 dikecilkan ke lebar 720 px dan dikirim sebagai JPEG bila Pillow terpasang.
 Baris **Stream** di panel menampilkan sumber frame dan fps.
+
+### Fitur keamanan & pemantauan di dashboard
+
+- **Uji tanpa kirim** (komentar dan posting): teks diketik dan dicek di HP lalu
+  dihapus; tidak ada yang terkirim. Tidak memakai batas harian dan tidak
+  menandai target sebagai "sudah dikerjakan". API: `"dry_run": true` di
+  `POST /api/action`. Audit log mencatat `"dry_run": true`.
+- **Konfirmasi** sebelum laporan, posting/komentar ke lebih dari satu HP, dan
+  aksi massal ≥ 10 aksi (item × HP).
+- **Detail job**: klik job di Aktivitas untuk melihat hasil per HP, parameter,
+  durasi, dan screenshot saat gagal. API: `GET /api/jobs/<id>` (field
+  `artifacts`) dan `GET /api/artifacts/<nama-file>` (hanya file dump
+  `facebook-<aksi>-<tanggal>-<jam>.png|xml` dari `GADS_UI_DUMP_DIR`).
+- **Cek akun**: membaca akun Facebook yang login di tiap HP (hanya membaca,
+  tidak mengganti). Hasil disimpan di `<manifest>.state.json` dan tampil di
+  tile; switch akun juga memperbaruinya. API: `POST /api/accounts/check`
+  `{"target": "all"}`.
+- **Status ADB/Appium** per HP di `/api/status` (`adb`: `device`/`missing`/
+  `unauthorized`/`offline`; `appium`: port menjawab atau tidak), dicek di latar
+  setiap 5 detik. `new_devices` berisi HP di USB yang belum ada di rack; banner
+  di dashboard menawarkan **Ganti slot** / **Tambah slot** (memutus semua HP,
+  menyimpan manifest, lalu menyambung lagi).
+- **Sesi dipulihkan**: `reconnected_at` di tile saat sesi Appium yang mati
+  dibuat ulang otomatis (tampil 10 menit).
+- **Layar penuh**: tombol di pojok tile (atau klik dua kali) membuka live view.
+- **Tema**: tombol di sidebar (otomatis / terang / gelap).
 
 ### Console V3 (grid semua HP)
 

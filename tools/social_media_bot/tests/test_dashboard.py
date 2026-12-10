@@ -856,6 +856,147 @@ class DashboardStateTests(unittest.TestCase):
         self.assertEqual(done["status"], "failed")
         self.assertIn("No connected devices", done["message"])
 
+    def _safety_state(self, **kwargs):
+        calls = []
+
+        def comment(driver, url, text="", **_):
+            calls.append((url, text))
+            return {"url": url}
+
+        platforms = {
+            "facebook": dashboard._LegacyPlatform(
+                {"comment": comment, "like": comment}, key="facebook", label="Facebook"
+            )
+        }
+        state = dashboard.DashboardState(self.bot, self.rack, platforms=platforms, **kwargs)
+        self.addCleanup(state.shutdown)
+        self.bot.connect_devices(self.rack)
+        return state, calls
+
+    def test_session_is_checked_before_every_action(self):
+        state, calls = self._safety_state()
+        checked = []
+        real_get = self.bot.get_driver
+        self.bot.ensure_session = lambda udid: (checked.append(udid), real_get(udid))[1]
+
+        wait_job(state, state.submit_action(
+            "comment", "d0", {"url": "https://www.facebook.com/reel/444/", "text": "Halo"})["id"])
+
+        self.assertEqual(checked, ["d0"])
+        self.assertEqual(len(calls), 1)
+
+    def test_allowlist_blocks_targets_that_are_not_listed(self):
+        state, calls = self._safety_state(
+            allowed_targets=["https://www.facebook.com/reel/111/"]
+        )
+        job = state.submit_action(
+            "comment", "d0", {"url": "https://www.facebook.com/reel/999/?s=x", "text": "Halo"}
+        )
+        done = wait_job(state, job["id"])
+
+        self.assertEqual(calls, [])
+        self.assertNotEqual(done["status"], "succeeded")
+
+    def test_allowlist_accepts_the_same_post_with_other_query_or_case(self):
+        state, calls = self._safety_state(
+            allowed_targets=["https://www.facebook.com/reel/111/"]
+        )
+        job = state.submit_action(
+            "comment", "d0", {"url": "HTTPS://www.facebook.com/reel/111?s=single_unit", "text": "Halo"}
+        )
+        wait_job(state, job["id"])
+
+        self.assertEqual(len(calls), 1)
+
+    def test_same_target_is_not_done_twice_on_the_same_device_today(self):
+        state, calls = self._safety_state()
+        url = "https://www.facebook.com/reel/222/"
+        first = wait_job(state, state.submit_action("comment", "d0", {"url": url, "text": "Halo"})["id"])
+        second = wait_job(state, state.submit_action("comment", "d0", {"url": url, "text": "Halo"})["id"])
+
+        self.assertEqual(first["status"], "succeeded")
+        self.assertNotEqual(second["status"], "succeeded")
+        self.assertEqual(len(calls), 1)
+
+    def test_audit_log_records_each_action_as_json_lines(self):
+        import json as _json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = Path(tmp) / "audit.jsonl"
+            state, _calls = self._safety_state(audit_log=audit)
+            wait_job(state, state.submit_action(
+                "comment", "d0", {"url": "https://www.facebook.com/reel/333/", "text": "Halo"})["id"])
+
+            lines = [_json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["action"], "comment")
+        self.assertEqual(lines[0]["device"], "d0")
+        self.assertTrue(lines[0]["ok"])
+        self.assertEqual(lines[0]["target"], "www.facebook.com/reel/333")
+
+    def test_target_key_normalizes_urls_and_usernames(self):
+        key = dashboard._target_key_for
+        self.assertEqual(key("https://www.facebook.com/reel/1/?s=x"), key("HTTPS://WWW.facebook.com/reel/1"))
+        self.assertEqual(key("@Akun.Uji"), "akun.uji")
+
+
+    def test_unconfirmed_send_is_never_retried(self):
+        import errors
+
+        calls = []
+
+        def sent_but_unseen(driver, username):
+            calls.append(username)
+            raise errors.UnconfirmedActionError("sent but not visible")
+
+        platforms = {
+            "facebook": dashboard._LegacyPlatform(
+                {"follow": sent_but_unseen}, key="facebook", label="Facebook"
+            )
+        }
+        state = dashboard.DashboardState(
+            self.bot, self.rack, platforms=platforms
+        )
+        self.addCleanup(state.shutdown)
+        self.bot.connect_devices(self.rack)
+
+        job = state.submit_bulk("follow", ["x"])  # retries=0 baseline
+        wait_job(state, job["id"])
+        baseline = len(calls)
+        calls.clear()
+
+        job = state.submit_bulk("follow", ["x"], retries=2)
+        wait_job(state, job["id"])
+
+        self.assertGreater(baseline, 0)
+        self.assertEqual(len(calls), baseline)
+
+    def test_ordinary_failure_is_still_retried(self):
+        calls = []
+
+        def flaky(driver, username):
+            calls.append(username)
+            raise RuntimeError("boom")
+
+        platforms = {
+            "facebook": dashboard._LegacyPlatform(
+                {"follow": flaky}, key="facebook", label="Facebook"
+            )
+        }
+        state = dashboard.DashboardState(
+            self.bot, self.rack, platforms=platforms
+        )
+        self.addCleanup(state.shutdown)
+        self.bot.connect_devices(self.rack)
+
+        job = state.submit_bulk("follow", ["x"], retries=2)
+        wait_job(state, job["id"])
+
+        self.assertGreater(len(calls), 1)
+
+
     def test_bulk_retry_requeues_only_failed_items(self):
         def flaky(driver, username):
             if username == "bad":
@@ -1629,128 +1770,79 @@ class DashboardHttpTests(unittest.TestCase):
         except json.JSONDecodeError:
             return status, {"body": body}
 
+    def test_ai_post_text_is_off_without_a_key(self):
+        status = self.request_json("/api/status")[1]
+        self.assertFalse(status["ai_text"]["enabled"])
+
+        code, body = self.request("/api/ai/post-text", method="POST", payload={"topic": "kopi"})
+
+        self.assertEqual(code, 503)
+        self.assertIn("OPENROUTER_API_KEY", body)
+
+    def test_ai_post_text_returns_the_generated_text(self):
+        class FakeGenerator:
+            model = "openrouter/free"
+
+            def generate(self, topic):
+                return f"Status tentang {topic}"
+
+        self.state._ai_text = FakeGenerator()
+
+        code, body = self.request("/api/ai/post-text", method="POST", payload={"topic": "kopi"})
+
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            json.loads(body),
+            {
+                "text": "Status tentang kopi",
+                "texts": ["Status tentang kopi"],
+                "model": "openrouter/free",
+                "fallback": False,
+            },
+        )
+        self.assertTrue(self.request_json("/api/status")[1]["ai_text"]["enabled"])
+
+    def test_ai_post_text_reports_openrouter_errors(self):
+        class Rejecting:
+            model = "openrouter/free"
+
+            def generate(self, topic):
+                raise dashboard.AiTextError("the OpenRouter API key was rejected")
+
+        self.state._ai_text = Rejecting()
+
+        code, body = self.request("/api/ai/post-text", method="POST", payload={})
+
+        self.assertEqual(code, 502)
+        self.assertIn("rejected", body)
+
     def test_index_and_static_assets(self):
         status, body = self.request("/")
         self.assertEqual(status, 200)
-        self.assertIn("Phone Farm", body)
+        self.assertIn("PhoneFarm", body)
         self.assertIn("/static/app.js", body)
-        self.assertIn('id="screen-panel"', body)
-        self.assertIn('id="screen-panel-img"', body)
-        self.assertIn('id="live-device-list"', body)
-        self.assertIn('id="live-strip-next"', body)
-        self.assertIn('id="screen-size"', body)
-        self.assertIn('value="actual"', body)
-        self.assertIn('id="screen-mute"', body)
-        self.assertIn('icon-volume-off', body)
-        self.assertIn('id="btn-close-apps"', body)
-        self.assertIn('id="screen-close-apps"', body)
-        self.assertIn('icon-apps', body)
-        self.assertIn('id="limits-reset"', body)
-        self.assertIn('id="setup-scan"', body)
-        self.assertIn('id="setup-save"', body)
-        self.assertIn('id="setup-devices"', body)
-        self.assertIn('id="campaign-text"', body)
-        self.assertIn('id="accordion-automation"', body)
-        self.assertIn('id="limit-follow"', body)
-        self.assertIn('id="limit-report"', body)
-        self.assertIn('id="field-reason-wrap"', body)
-        self.assertIn('id="field-reason"', body)
-        self.assertIn('value="i_dont_like"', body)
-        self.assertIn('id="health-check"', body)
-        self.assertIn('id="notify-enable"', body)
-        self.assertIn('id="btn-theme"', body)
-        self.assertIn('id="btn-console"', body)
-        self.assertIn('id="console"', body)
-        self.assertIn('class="console-side"', body)
-        self.assertIn('id="console-slots"', body)
-        self.assertIn('id="console-grid"', body)
-        self.assertIn('id="console-tile-size"', body)
-        self.assertIn('id="console-preview"', body)
-        self.assertIn('id="console-lowband"', body)
-        self.assertIn('id="console-live"', body)
-        self.assertIn('id="console-live-img"', body)
-        self.assertIn('id="console-text-modal"', body)
-        self.assertIn('id="console-help-modal"', body)
-        self.assertIn('id="console-v2"', body)
-        self.assertIn('data-console-action="snapshot"', body)
-        self.assertIn('data-console-key="home"', body)
-        self.assertIn('icon-check', body)
-        self.assertIn('icon-search', body)
-        self.assertIn('icon-wifi', body)
-        self.assertIn('icon-keyboard', body)
-        self.assertIn("gads.view", body)
-        self.assertIn("dataset.view", body)
-        self.assertIn('name="theme-color"', body)
-        self.assertIn("dataset.theme", body)
-        self.assertIn('class="workspace"', body)
-        self.assertIn('class="stats"', body)
-        self.assertIn('aria-label="Ringkasan" hidden', body)
-        self.assertIn('id="accordion-action"', body)
-        self.assertIn('id="accordion-jobs"', body)
-        self.assertIn('id="accordion-activity"', body)
-        self.assertIn('id="control-accordion"', body)
-        self.assertEqual(body.count('class="accordion-glyph"'), 6)
-        self.assertIn('class="icon-sprite"', body)
-        self.assertGreaterEqual(body.count('class="btn-icon"'), 20)
-        self.assertNotIn('id="devices-grid"', body)
-        self.assertNotIn('id="device-search"', body)
-        self.assertNotIn('id="btn-live"', body)
-        self.assertNotIn('id="screen-modal"', body)
-        self.assertNotIn('class="modal-backdrop"', body)
+        self.assertIn("/static/styles.css", body)
+        for element_id in (
+            "grid", "search", "tile-size", "select-online", "clear-selection",
+            "open-action", "drawer", "action-form", "platform", "action", "fields",
+            "bulk-toggle", "bulk-items", "jobs", "log", "human-start", "limits",
+            "limits-reset", "connect-all", "disconnect-all",
+        ):
+            self.assertIn(f'id="{element_id}"', body)
 
         status, script = self.request("/static/app.js")
         self.assertEqual(status, 200)
         self.assertIn("/api/status", script)
-        self.assertIn("screen-panel", script)
-        self.assertIn("renderLiveStrip", script)
-        self.assertIn("applyScreenSize", script)
-        self.assertIn("toggleLiveMute", script)
-        self.assertIn("/audio", script)
-        self.assertIn("closeApps", script)
-        self.assertIn("/api/apps/close", script)
-        self.assertIn("/api/automation/reset", script)
-        self.assertIn("scanSetup", script)
-        self.assertIn("renderCampaignPlatforms", script)
-        self.assertIn("maybeNotify", script)
-        self.assertIn("applyTheme", script)
-        self.assertIn("gads.theme", script)
-        self.assertIn("gads.view", script)
-        self.assertIn("setView", script)
-        self.assertIn("renderConsole", script)
-        self.assertIn("consoleActionDevices", script)
-        self.assertIn("openConsoleLive", script)
-        self.assertIn("CONSOLE_PREVIEW_LIMIT", script)
-        self.assertIn("/stream?interval=", script)
+        self.assertIn("/api/action", script)
+        self.assertIn("/api/bulk", script)
+        self.assertIn("/api/connect", script)
+        self.assertIn("/api/human", script)
+        self.assertIn("/api/automation", script)
         self.assertIn("/thumbnail", script)
-        self.assertIn("pollConsolePreview", script)
-        self.assertIn("gads.console.preview", script)
-        self.assertIn('report: "Report post"', script)
-        self.assertIn("field-reason", script)
-        self.assertIn('report: ["url", "reason"]', script)
-        self.assertIn("closeAccordion", script)
-        self.assertIn("setButtonLabel", script)
-        self.assertIn("icon(\"x\")", script)
-        self.assertIn("\\uFEFF", script)
 
-        status, styles = self.request("/static/styles.css")
+        status, css = self.request("/static/styles.css")
         self.assertEqual(status, 200)
-        self.assertIn("--bg", styles)
-        self.assertIn('html[data-theme="light"]', styles)
-        self.assertIn("--surface-input", styles)
-        self.assertIn(".accordion-glyph", styles)
-        self.assertIn(".btn-icon", styles)
-        self.assertIn("[hidden]", styles)
-        self.assertIn("display: none !important", styles)
-        self.assertNotIn(".devices-grid", styles)
-        self.assertIn('[data-screen-size="actual"]', styles)
-        self.assertIn("html[data-view=\"v3\"]", styles)
-        self.assertIn(".console-grid", styles)
-        self.assertIn(".console-tool", styles)
-        self.assertIn(".console-tile.is-selected", styles)
-        self.assertIn(".console-slots", styles)
-
-        status, _body = self.request("/static/missing.js")
-        self.assertEqual(status, 404)
+        self.assertIn(".tile", css)
 
     def test_status_endpoint(self):
         status, payload = self.request_json("/api/status")
@@ -2384,6 +2476,272 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertEqual(payload["logs"], [])
 
 
+class DryRunPlatform(dashboard.PlatformAdapter):
+    """Adapter with dry-run comment/post and a readable account."""
+
+    info = dashboard.PlatformInfo(
+        "facebook",
+        "Facebook",
+        "com.facebook.katana",
+        {
+            "post": ("text",),
+            "comment": ("url", "text"),
+            "follow": ("username",),
+            "switch": ("account",),
+        },
+    )
+    dry_run_actions = ("comment", "post")
+    can_read_account = True
+
+    def __init__(self):
+        self.calls = []
+        self.account = "Ayu Lestari"
+
+    def create_post(self, driver, text, **kwargs):
+        self.calls.append(("post", text, kwargs))
+        status = "dry_run" if kwargs.get("dry_run") else "posted"
+        return {"post_text": text, "status": status}
+
+    def comment_on_post(self, driver, url, text, **kwargs):
+        self.calls.append(("comment", text, kwargs))
+        status = "dry_run" if kwargs.get("dry_run") else "commented"
+        return {"target_url": url, "comment_text": text, "status": status}
+
+    def follow_user(self, driver, username, **kwargs):
+        self.calls.append(("follow", username, kwargs))
+        return {"username": username, "status": "followed"}
+
+    def switch_account(self, driver, account="next", **kwargs):
+        from models import SwitchResult
+
+        self.account = "Budi"
+        return SwitchResult(account, "switched", "Ayu Lestari", "Budi")
+
+    def read_account(self, driver, **kwargs):
+        from models import AccountResult
+
+        return AccountResult(self.account, (self.account, "Budi"))
+
+    def go_home(self, driver, **kwargs):
+        return True
+
+
+class DashboardUxFeatureTests(unittest.TestCase):
+    """Dry run, account check, job detail, artifacts and device health."""
+
+    def setUp(self):
+        self.rack = make_rack(2)
+        self.bot = FakeBot(self.rack)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.manifest = Path(self.tmp.name) / "rack.json"
+        self.audit = Path(self.tmp.name) / "audit.jsonl"
+        self.platform = DryRunPlatform()
+        self.state = self.make_state()
+
+    def make_state(self):
+        state = dashboard.DashboardState(
+            self.bot,
+            self.rack,
+            platforms={"facebook": self.platform},
+            manifest_path=self.manifest,
+            audit_log=self.audit,
+        )
+        self.addCleanup(state.shutdown)
+        return state
+
+    def test_dry_run_comment_passes_the_flag_and_spends_nothing(self):
+        params = {"url": "https://facebook.com/p/1", "text": "Mantap"}
+        job = self.state.submit_action("comment", "d0", dict(params), dry_run=True)
+        done = wait_job(self.state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertTrue(done["label"].startswith("[Uji] "))
+        self.assertIn("Uji tanpa kirim", done["message"])
+        self.assertTrue(self.platform.calls[-1][2]["dry_run"])
+        self.assertEqual(self.state.automation_snapshot()["usage"], {})
+        record = json.loads(self.audit.read_text().splitlines()[-1])
+        self.assertTrue(record["dry_run"])
+
+        # The dry run did not mark the target as done: the real send still runs.
+        job = self.state.submit_action("comment", "d0", dict(params))
+        done = wait_job(self.state, job["id"])
+        self.assertEqual(done["status"], "succeeded")
+        self.assertNotIn("dry_run", self.platform.calls[-1][2])
+
+    def test_dry_run_is_refused_for_actions_that_cannot_test(self):
+        with self.assertRaises(ValueError):
+            self.state.submit_action("follow", "d0", {"username": "x"}, dry_run=True)
+        with self.assertRaises(ValueError):
+            self.state.submit_action("post", "d0", {"text": "x"}, dry_run="yes")
+
+    def test_account_check_is_stored_shown_and_persisted(self):
+        job = self.state.submit_account_check("all")
+        done = wait_job(self.state, job["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertIn("Ayu Lestari", done["message"])
+        device = self.state.status()["devices"][0]
+        self.assertEqual(device["account"]["name"], "Ayu Lestari")
+        self.assertEqual(device["account"]["accounts"], ["Ayu Lestari", "Budi"])
+
+        restarted = self.make_state()
+        self.assertEqual(
+            restarted.status()["devices"][1]["account"]["name"], "Ayu Lestari"
+        )
+
+    def test_switch_updates_the_known_account(self):
+        job = self.state.submit_action("switch", "d1", {"account": "next"})
+        wait_job(self.state, job["id"])
+
+        devices = {d["udid"]: d for d in self.state.status()["devices"]}
+        self.assertEqual(devices["d1"]["account"]["name"], "Budi")
+        self.assertIsNone(devices["d0"]["account"])
+
+    def test_account_check_rejects_unknown_devices(self):
+        with self.assertRaises(ValueError):
+            self.state.submit_account_check("nope")
+
+    def test_job_detail_lists_existing_failure_screenshots(self):
+        with mock.patch.dict(os.environ, {"GADS_UI_DUMP_DIR": self.tmp.name}):
+            shot = Path(self.tmp.name) / "facebook-comment-20261210-101500.png"
+            shot.write_bytes(b"\x89PNG fake")
+
+            def failing(driver, url, text, **kwargs):
+                raise RuntimeError(
+                    f"no editor (UI dump: {shot.with_suffix('.xml')}, {shot}, "
+                    "/tmp/facebook-comment-20990101-000000.png)"
+                )
+
+            self.platform.comment_on_post = failing
+            job = self.state.submit_action(
+                "comment", "d0", {"url": "https://facebook.com/p/1", "text": "Hai"}
+            )
+            wait_job(self.state, job["id"])
+            detail = self.state.job_detail(job["id"])
+
+        self.assertEqual(detail["status"], "failed")
+        self.assertEqual(detail["artifacts"], [shot.name])
+        self.assertIn("no editor", detail["error"])
+        self.assertIsNone(self.state.job_detail("job-999"))
+
+    def test_status_reports_adb_appium_and_new_devices(self):
+        adb_output = (
+            "List of devices attached\n"
+            "d0 device usb:1 model:A\n"
+            "d1 unauthorized usb:2\n"
+            "NEW123 device usb:3 model:B\n"
+        )
+        with mock.patch.object(dashboard, "run_adb", return_value=adb_output), \
+                mock.patch.object(dashboard.socket, "create_connection", side_effect=OSError):
+            self.state._refresh_health()
+        snapshot = self.state.status()
+
+        devices = {d["udid"]: d for d in snapshot["devices"]}
+        self.assertEqual(devices["d0"]["adb"], "device")
+        self.assertEqual(devices["d1"]["adb"], "unauthorized")
+        self.assertFalse(devices["d0"]["appium"])
+        self.assertEqual(snapshot["new_devices"], ["NEW123"])
+        self.assertTrue(snapshot["adb_ok"])
+        platform = snapshot["platforms"][0]
+        self.assertEqual(platform["dry_run"], ["comment", "post"])
+        self.assertTrue(platform["account_check"])
+
+    def test_restored_session_is_flagged_on_the_tile(self):
+        replacement = object()
+        self.bot.ensure_session = lambda udid: replacement
+        job = self.state.submit_action("post", "d0", {"text": "Halo"})
+        wait_job(self.state, job["id"])
+
+        devices = {d["udid"]: d for d in self.state.status()["devices"]}
+        self.assertIsNotNone(devices["d0"]["reconnected_at"])
+        self.assertIsNone(devices["d1"]["reconnected_at"])
+
+    def test_ai_alternatives_use_one_multi_request(self):
+        class FakeGenerator:
+            model = "google/gemma-4-31b-it:free"
+            last_model = "openrouter/free"
+
+            def generate(self, topic):
+                raise AssertionError("generate_many should be used")
+
+            def generate_many(self, topic, count):
+                return [f"{topic} {index}" for index in range(count)]
+
+        self.state._ai_text = FakeGenerator()
+        result = self.state.generate_ai_post_text("kopi", 3)
+
+        self.assertEqual(result["texts"], ["kopi 0", "kopi 1", "kopi 2"])
+        self.assertEqual(result["text"], "kopi 0")
+        self.assertTrue(result["fallback"])
+        with self.assertRaises(ValueError):
+            self.state.generate_ai_post_text("kopi", 9)
+
+
+class ArtifactHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {"GADS_UI_DUMP_DIR": self.tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.state = dashboard.DashboardState(
+            FakeBot(), make_rack(1), actions=fake_actions()
+        )
+        self.server = dashboard.DashboardServer(("127.0.0.1", 0), self.state)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        host, port = self.server.server_address[:2]
+        self.base = f"http://{host}:{port}"
+
+        def stop():
+            self.server.shutdown()
+            self.server.server_close()
+            self.state.shutdown()
+
+        self.addCleanup(stop)
+
+    def get(self, path):
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=3) as response:
+                return response.status, response.headers.get("Content-Type"), response.read()
+        except urllib.error.HTTPError as error:
+            try:
+                return error.code, None, error.read()
+            finally:
+                error.close()
+
+    def test_serves_a_failure_screenshot(self):
+        name = "facebook-post-20261210-090000.png"
+        (Path(self.tmp.name) / name).write_bytes(b"\x89PNG data")
+
+        status, content_type, body = self.get(f"/api/artifacts/{name}")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(content_type, "image/png")
+        self.assertEqual(body, b"\x89PNG data")
+
+    def test_rejects_other_names_and_traversal(self):
+        (Path(self.tmp.name) / "secret.txt").write_text("x")
+        for path in (
+            "/api/artifacts/secret.txt",
+            "/api/artifacts/..%2Frack.json",
+            "/api/artifacts/facebook-post-20261210-090001.png",
+        ):
+            self.assertEqual(self.get(path)[0], 404, path)
+
+    def test_get_job_detail_route(self):
+        job = self.state.submit_disconnect()
+        wait_job(self.state, job["id"])
+
+        status, _type, body = self.get(f"/api/jobs/{job['id']}")
+        self.assertEqual(status, 200)
+        detail = json.loads(body)
+        self.assertEqual(detail["id"], job["id"])
+        self.assertEqual(detail["artifacts"], [])
+        self.assertEqual(self.get("/api/jobs/job-404")[0], 404)
+
+
 class DashboardAuthTests(unittest.TestCase):
     TOKEN = "test-dashboard-token"
 
@@ -2480,7 +2838,7 @@ class DashboardAuthTests(unittest.TestCase):
             "GET", "/", headers={"Cookie": cookie}
         )
         self.assertEqual(status, 200)
-        self.assertIn("Phone Farm", body)
+        self.assertIn("PhoneFarm", body)
 
     def test_bearer_token_allows_api(self):
         status, body, _headers = self._request(

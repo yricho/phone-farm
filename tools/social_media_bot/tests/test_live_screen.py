@@ -413,8 +413,13 @@ class ScreenStreamManagerLiveTests(unittest.TestCase):
 
         sources = manager._frame_sources_for("emu_Provider/AVD")
 
-        self.assertEqual([name for name, _ in sources], ["adb", "mjpeg"])
-        mjpeg = sources[1][1]
+        # screenrecord leads when PyAV is installed; adb then MJPEG follow.
+        names = [name for name, _ in sources]
+        expected = ["adb", "mjpeg"]
+        if dashboard.ScreenrecordFrameSource.available():
+            expected.insert(0, "screenrecord")
+        self.assertEqual(names, expected)
+        mjpeg = dict(sources)["mjpeg"]
         self.assertEqual(
             mjpeg.url,
             "http://hub:10000/device/emu_Provider%2FAVD/android-stream-mjpeg",

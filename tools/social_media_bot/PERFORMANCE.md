@@ -56,12 +56,15 @@ DashboardRequestHandler._serve_stream()
    ▼
 DeviceStream._capture_loop()  (thread daemon, satu per UDID)
    │  1. sumber frame berurutan, yang pertama berhasil dipakai:
-   │       a. "adb"   → AdbFrameGrabber.capture()   (device menempel di host)
-   │       b. "mjpeg" → MjpegFrameSource.capture()  (bila --mjpeg-url diisi)
-   │       c. "appium"→ driver.get_screenshot_as_png()
+   │       a. "screenrecord" → ScreenrecordFrameSource.capture() (H.264 dari
+   │                            adb screenrecord, didekode PyAV; hanya bila
+   │                            paket `av` terpasang)
+   │       b. "adb"   → AdbFrameGrabber.capture()   (device menempel di host)
+   │       c. "mjpeg" → MjpegFrameSource.capture()  (bila --mjpeg-url diisi)
+   │       d. "appium"→ driver.get_screenshot_as_png()
    │  2. FrameEncoder: kecilkan ke --stream-max-width, encode JPEG (Pillow)
    │  3. simpan frame + notify subscriber
-   └─ sleep(interval - elapsed)   (MJPEG: polling 50 ms, duplikat dilewati)
+   └─ sleep(interval - elapsed)   (MJPEG & screenrecord: polling 50 ms, frame sama dilewati)
    ▼
 multipart/x-mixed-replace, tiap part: Content-Type: image/jpeg (atau image/png)
 ```

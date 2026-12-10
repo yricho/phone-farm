@@ -2,6 +2,7 @@
 
 import re
 import sys
+import logging
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -10,8 +11,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import humanize  # noqa: E402
 
-# Typing must be instant in tests: the delays are exercised separately.
-humanize.set_profile(humanize.TypingProfile((0.0, 0.0), (0.0, 0.0)))
+# Typing must be instant in tests: the delays are exercised separately. The
+# profile is restored after this module so other test modules see the default.
+_ORIGINAL_TYPING_PROFILE = humanize.PROFILE
+
+
+def setUpModule():
+    humanize.set_profile(humanize.TypingProfile((0.0, 0.0), (0.0, 0.0)))
+
+
+def tearDownModule():
+    humanize.set_profile(_ORIGINAL_TYPING_PROFILE)
 
 import platforms.base as base  # noqa: E402
 import platforms.facebook as facebook_adapter  # noqa: E402
@@ -41,7 +51,9 @@ class FakeElement:
         class_name="android.widget.TextView",
         resource_id="",
         displayed=True,
+        on_click=None,
     ):
+        self.on_click = on_click
         self.text = text
         self.content_desc = content_desc
         self.class_name = class_name
@@ -51,6 +63,8 @@ class FakeElement:
 
     def click(self):
         self.clicked += 1
+        if self.on_click is not None:
+            self.on_click(self)
 
     def clear(self):
         self.text = ""
@@ -101,6 +115,13 @@ def _match_xpath_all_descriptions(value, element):
         return None
     desc = (element.content_desc or "").lower()
     return all(fragment.lower() in desc for fragment in fragments)
+
+
+def _post_comment(driver, editor):
+    """What the app does on send: empty the box, list the comment."""
+    text = editor.text
+    editor.text = ""
+    driver.elements.append(FakeElement(content_desc=f"me mengatakan {text}"))
 
 
 class FakeDriver:
@@ -209,7 +230,7 @@ def build_comment_elements(comment_text="Comment", send_text="Post"):
 class GoHomeTests(unittest.TestCase):
     """The dashboard sends every action's phone back to the home feed."""
 
-    def test_facebook_go_home_uses_the_feed_deep_link(self):
+    def test_facebook_go_home_restarts_the_launcher_on_a_fresh_task(self):
         from types import SimpleNamespace
 
         calls = []
@@ -219,9 +240,27 @@ class GoHomeTests(unittest.TestCase):
         )
 
         self.assertTrue(facebook_adapter.FacebookPlatform().go_home(driver))
-        self.assertEqual(calls[0][0], "mobile: deepLink")
-        self.assertEqual(calls[0][1]["url"], "fb://feed")
-        self.assertEqual(calls[0][1]["package"], "com.facebook.katana")
+        script, args = calls[0]
+        self.assertEqual(script, "mobile: startActivity")
+        self.assertEqual(args["component"], "com.facebook.katana/.LoginActivity")
+        self.assertEqual(args["flags"], "0x10008000")
+        self.assertEqual(len(calls), 1)  # no fb://feed needed
+
+    def test_facebook_go_home_falls_back_to_the_feed_deep_link(self):
+        from types import SimpleNamespace
+
+        calls = []
+
+        def execute(script, args=None):
+            calls.append((script, args))
+            if script == "mobile: startActivity":
+                raise Exception("Activity not found")
+
+        driver = SimpleNamespace(execute_script=execute, query_app_state=lambda package: 4)
+
+        self.assertTrue(facebook_adapter.FacebookPlatform().go_home(driver))
+        self.assertEqual(calls[1][0], "mobile: deepLink")
+        self.assertEqual(calls[1][1]["url"], "fb://feed")
 
     def test_go_home_falls_back_to_activate_app(self):
         from types import SimpleNamespace
@@ -349,6 +388,159 @@ class PlatformRegistryTests(unittest.TestCase):
         args, kwargs = legacy.call_args
         self.assertEqual(args[1], "https://www.facebook.com/example/posts/1")
         self.assertEqual(args[2], "spam")
+
+
+_ORIGINAL_BASE_CHOOSER_WAIT = None
+
+
+def setUpModule():
+    global _ORIGINAL_BASE_CHOOSER_WAIT
+    _ORIGINAL_BASE_CHOOSER_WAIT = base.CHOOSER_WAIT_SECONDS
+    # Fake drivers never show the chooser; do not wait for it in every test.
+    base.CHOOSER_WAIT_SECONDS = 0.0
+
+
+def tearDownModule():
+    base.CHOOSER_WAIT_SECONDS = _ORIGINAL_BASE_CHOOSER_WAIT
+
+
+class BaseSessionLostTests(unittest.TestCase):
+    def test_dead_session_is_reported_instead_of_a_url_error(self):
+        import errors
+
+        driver = FakeDriver([])
+
+        def dead(script, args=None):
+            raise Exception("invalid session id")
+
+        driver.execute_script = dead
+
+        with self.assertRaises(errors.SessionLostError):
+            base.open_url(driver, "https://www.facebook.com/x", "com.facebook.katana", logging.getLogger("t"))
+
+
+class LinkActivityTests(unittest.TestCase):
+    def test_facebook_links_open_in_its_link_handler_with_a_fresh_task(self):
+        driver = FakeDriver([])
+
+        base.open_url(
+            driver, "https://www.facebook.com/reel/1", "com.facebook.katana",
+            logging.getLogger("t"), "Facebook", facebook_adapter.FacebookPlatform.link_activity,
+        )
+
+        script, args = driver.scripts[0]
+        self.assertEqual(script, "mobile: startActivity")
+        self.assertEqual(args["component"], "com.facebook.katana/.IntentUriHandler")
+        self.assertNotIn("intent", args)  # would make `am` drop the URL
+        self.assertEqual(args["uri"], "https://www.facebook.com/reel/1")
+        self.assertEqual(args["flags"], "0x10008000")  # NEW_TASK | CLEAR_TASK
+        self.assertEqual(len(driver.scripts), 1)
+
+    def test_failed_link_handler_falls_back_to_the_deep_link(self):
+        driver = FakeDriver([])
+        real = driver.execute_script
+
+        def flaky(script, args=None):
+            if script == "mobile: startActivity" and "component" in (args or {}):
+                driver.scripts.append((script, args))
+                raise Exception("Activity not found")
+            return real(script, args)
+
+        driver.execute_script = flaky
+
+        base.open_url(
+            driver, "https://www.facebook.com/reel/1", "com.facebook.katana",
+            logging.getLogger("t"), "Facebook", ".IntentUriHandler",
+        )
+
+        self.assertEqual([name for name, _ in driver.scripts][:2], ["mobile: startActivity", "mobile: deepLink"])
+
+
+class AppChooserTests(unittest.TestCase):
+    def test_once_button_confirms_the_app(self):
+        driver = FakeDriver([])
+        title = FakeElement(text="Buka dengan")
+
+        class Once(FakeElement):
+            def click(self):
+                self.clicked += 1
+                driver.elements[:] = []
+
+        driver.elements = [title, Once(text="Sekali ini saja")]
+        opened = base.dismiss_app_chooser(
+            driver, logging.getLogger("t"), "Facebook", timeout=0.1
+        )
+
+        self.assertTrue(opened)
+        self.assertEqual(driver.elements, [])
+
+    def test_disabled_just_once_button_is_enabled_by_picking_the_app_first(self):
+        driver = FakeDriver([])
+        title = FakeElement(text="Buka dengan")
+
+        class OnceButton(FakeElement):
+            enabled_now = False
+
+            def get_attribute(self, name):
+                if name == "enabled":
+                    return "true" if self.enabled_now else "false"
+                return super().get_attribute(name)
+
+            def click(self):
+                self.clicked += 1
+                if self.enabled_now:
+                    driver.elements[:] = []
+
+        once = OnceButton(text="Sekali ini saja")
+
+        class Entry(FakeElement):
+            def click(self):
+                self.clicked += 1
+                once.enabled_now = True
+
+        entry = Entry(text="Facebook")
+        driver.elements = [title, entry, once]
+
+        with mock.patch.object(base.time, "sleep"):
+            self.assertTrue(base.dismiss_app_chooser(driver, logging.getLogger("t"), "Facebook", timeout=0.1))
+
+        self.assertEqual(entry.clicked, 1)
+        self.assertEqual(once.clicked, 1)
+
+    def test_no_chooser_returns_false(self):
+        driver = FakeDriver([])
+
+        self.assertFalse(
+            base.dismiss_app_chooser(driver, logging.getLogger("t"), "Facebook", timeout=0)
+        )
+
+    def test_never_taps_always_option(self):
+        driver = FakeDriver([])
+        title = FakeElement(text="Buka dengan")
+        always = FakeElement(text="Selalu")
+        driver.elements = [title, always]
+
+        with self.assertRaises(base.PlatformAutomationError):
+            base.dismiss_app_chooser(driver, logging.getLogger("t"), "Facebook", timeout=0)
+        self.assertEqual(always.clicked, 0)
+        self.assertEqual(driver.keycodes, [4])
+
+    def test_open_url_resolves_chooser_for_the_app_label(self):
+        driver = FakeDriver([])
+        title = FakeElement(text="Buka dengan")
+
+        class Once(FakeElement):
+            def click(self):
+                self.clicked += 1
+                driver.elements[:] = []
+
+        driver.elements = [title, Once(text="Sekali ini saja")]
+        with mock.patch.object(base, "CHOOSER_WAIT_SECONDS", 0.1):
+            base.open_url(driver, "https://www.facebook.com/x", "com.facebook.katana",
+                          logging.getLogger("t"), "Facebook")
+
+        self.assertEqual(driver.scripts[0][0], "mobile: deepLink")
+        self.assertEqual(driver.elements, [])
 
 
 class PlatformFlowTests(unittest.TestCase):
@@ -520,7 +712,10 @@ class PlatformFlowTests(unittest.TestCase):
         self.assertIn("translate(@content-desc", value)
 
     def test_instagram_like_and_save(self):
-        like = FakeElement(text="Like", content_desc="Like")
+        like = FakeElement(
+            text="Like", content_desc="Like",
+            on_click=lambda e: setattr(e, "content_desc", "Disukai"),
+        )
         driver = FakeDriver([like])
         result = InstagramPlatform().like_post(
             driver,
@@ -531,7 +726,10 @@ class PlatformFlowTests(unittest.TestCase):
         self.assertEqual(result.status, STATUS_LIKED)
         self.assertEqual(like.clicked, 1)
 
-        save = FakeElement(text="Save", content_desc="Save")
+        save = FakeElement(
+            text="Save", content_desc="Save",
+            on_click=lambda e: setattr(e, "content_desc", "Hapus dari Tersimpan"),
+        )
         driver = FakeDriver([save])
         result = InstagramPlatform().save_post(
             driver,
@@ -568,6 +766,7 @@ class PlatformFlowTests(unittest.TestCase):
                 return matches
 
         driver = RevealDriver(elements)
+        refs["send"].on_click = lambda e: _post_comment(driver, refs["editor"])
         result = InstagramPlatform().comment_on_post(
             driver,
             "https://www.instagram.com/p/abc123/",
@@ -578,7 +777,148 @@ class PlatformFlowTests(unittest.TestCase):
 
         self.assertTrue(result.commented)
         self.assertEqual(refs["button"].clicked, 1)
-        self.assertEqual(refs["editor"].text, "Halo")
+        self.assertEqual(refs["editor"].text, "")  # sent: box emptied
+        self.assertEqual(driver.elements[-1].content_desc, "me mengatakan Halo")
+
+    def test_instagram_comment_uses_the_real_composer(self):
+        # Layout seen on a real phone: the composer is an AutoCompleteTextView
+        # and the send control is an icon labelled "Posting".
+        ig = "com.instagram.android:id/"
+        button = FakeElement(
+            content_desc="Komentar", resource_id=ig + "row_feed_button_comment"
+        )
+        editor = FakeElement(
+            class_name="android.widget.AutoCompleteTextView",
+            resource_id=ig + "layout_comment_thread_edittext_multiline",
+            displayed=False,
+        )
+        send = FakeElement(
+            content_desc="Posting",
+            class_name="android.widget.ImageView",
+            resource_id=ig + "layout_comment_thread_post_button_icon",
+        )
+
+        class SheetDriver(FakeDriver):
+            def find_elements(self, by, value):
+                if button.clicked:
+                    editor.displayed = True
+                return super().find_elements(by, value)
+
+        driver = SheetDriver([button, editor, send])
+        send.on_click = lambda e: _post_comment(driver, editor)
+        result = InstagramPlatform().comment_on_post(
+            driver,
+            "https://www.instagram.com/share/ENqK4DUF2",
+            "nice",
+            delay_range=(0, 0),
+            timeout=0.1,
+        )
+
+        self.assertTrue(result.commented)
+        self.assertEqual(button.clicked, 1)
+        self.assertEqual(editor.text, "")  # sent: box emptied
+        self.assertEqual(driver.elements[-1].content_desc, "me mengatakan nice")
+        self.assertEqual(send.clicked, 1)
+
+    def test_instagram_save_uses_indonesian_labels(self):
+        ig = "com.instagram.android:id/row_feed_button_save"
+        button = FakeElement(
+            content_desc="Tambahkan ke Tersimpan", resource_id=ig,
+            on_click=lambda e: setattr(e, "content_desc", "Hapus dari Tersimpan"),
+        )
+        result = InstagramPlatform().save_post(
+            FakeDriver([button]), "https://www.instagram.com/p/x/",
+            delay_range=(0, 0), timeout=0.1,
+        )
+        self.assertEqual(result.status, STATUS_SAVED)
+        self.assertEqual(button.clicked, 1)
+
+        # Already saved: same id, other label -> must not be tapped (unsave)
+        saved = FakeElement(content_desc="Hapus dari Tersimpan", resource_id=ig)
+        result = InstagramPlatform().save_post(
+            FakeDriver([saved]), "https://www.instagram.com/p/x/",
+            delay_range=(0, 0), timeout=0.1,
+        )
+        self.assertEqual(result.status, "already_saved")
+        self.assertEqual(saved.clicked, 0)
+
+    def test_instagram_reports_actions_that_did_not_register(self):
+        ig = "com.instagram.android:id/"
+        url = "https://www.instagram.com/p/x/"
+        fast = dict(delay_range=(0, 0), timeout=0.1)
+
+        like = FakeElement(content_desc="Suka")  # tap ignored by the app
+        with self.assertRaisesRegex(Exception, "like did not register"):
+            InstagramPlatform().like_post(FakeDriver([like]), url, **fast)
+        self.assertEqual(like.clicked, 1)
+
+        save = FakeElement(content_desc="Tambahkan ke Tersimpan")
+        with self.assertRaisesRegex(Exception, "save did not register"):
+            InstagramPlatform().save_post(FakeDriver([save]), url, **fast)
+
+        def composer():
+            editor = FakeElement(
+                class_name="android.widget.AutoCompleteTextView",
+                resource_id=ig + "layout_comment_thread_edittext_multiline",
+            )
+            send = FakeElement(
+                content_desc="Posting",
+                resource_id=ig + "layout_comment_thread_post_button_icon",
+            )
+            return editor, send
+
+        # Send tapped but the text stays in the box (e.g. blocked/offline)
+        editor, send = composer()
+        with self.assertRaisesRegex(Exception, "still in the comment box"):
+            InstagramPlatform().comment_on_post(
+                FakeDriver([editor, send]), url, "halo semua", **fast
+            )
+
+        # Box emptied but the comment never shows up in the list
+        editor, send = composer()
+        send.on_click = lambda e: setattr(editor, "text", "")
+        with self.assertRaisesRegex(Exception, "does not appear"):
+            InstagramPlatform().comment_on_post(
+                FakeDriver([editor, send]), url, "halo semua", **fast
+            )
+
+    def test_verification_is_off_for_unchecked_platforms(self):
+        like = FakeElement(content_desc="Like")  # label never changes
+        result = TikTokPlatform().like_post(
+            FakeDriver([like]), "https://www.tiktok.com/@a/video/1",
+            delay_range=(0, 0), timeout=0.1,
+        )
+        self.assertEqual(result.status, STATUS_LIKED)
+
+    def test_instagram_refuses_to_act_on_the_home_feed(self):
+        # A link the app ignores leaves the feed open: the comment button
+        # there belongs to some random post, so nothing may be tapped.
+        logo = FakeElement(
+            content_desc="Kabar Beranda Instagram",
+            class_name="android.widget.ImageView",
+            resource_id="com.instagram.android:id/title_logo",
+        )
+        feed_button = FakeElement(
+            content_desc="Komentar",
+            resource_id="com.instagram.android:id/row_feed_button_comment",
+        )
+        like = FakeElement(content_desc="Like")
+        for action in ("comment", "like"):
+            with self.subTest(action=action):
+                driver = FakeDriver([logo, feed_button, like])
+                with self.assertRaisesRegex(Exception, "home feed"):
+                    if action == "comment":
+                        InstagramPlatform().comment_on_post(
+                            driver, "https://www.instagram.com/p/x/", "hai",
+                            delay_range=(0, 0), timeout=0.1,
+                        )
+                    else:
+                        InstagramPlatform().like_post(
+                            driver, "https://www.instagram.com/p/x/",
+                            delay_range=(0, 0), timeout=0.1,
+                        )
+                self.assertEqual(feed_button.clicked, 0)
+                self.assertEqual(like.clicked, 0)
 
     def test_unsupported_media_posts_raise(self):
         driver = FakeDriver([])

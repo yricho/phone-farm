@@ -66,6 +66,17 @@ class FacebookPlatform(PlatformAdapter):
 
     #: Facebook home feed; verified with the Android app.
     home_links = ("fb://feed", "fb://home")
+    #: Facebook's link handler: no "Open with" chooser, and opened from HOME
+    #: so a feed already on screen cannot swallow the link.
+    link_activity = ".IntentUriHandler"
+    #: Facebook's launcher; started with CLEAR_TASK to get back to the feed.
+    launch_activity = ".LoginActivity"
+    #: Comment and post can be typed and checked without sending.
+    dry_run_actions = ("comment", "post")
+    can_read_account = True
+
+    def read_account(self, driver: Any, **kwargs: Any) -> Any:
+        return facebook_actions.read_account(driver, **kwargs)
 
     def follow_user(self, driver: Any, username: str, **kwargs: Any) -> Any:
         return facebook_actions.follow_user(driver, username, **kwargs)

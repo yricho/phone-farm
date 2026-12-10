@@ -21,6 +21,8 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 __all__ = ["DEFAULT_SECONDS", "human_browse"]
 
+KEYCODE_HOME = 3
+
 #: Default session length: 5 minutes, as asked for by the operator.
 DEFAULT_SECONDS = 300.0
 #: How often :func:`human_browse` checks the cancellation callback.
@@ -179,6 +181,20 @@ def _sleep_unless_stopped(
         time.sleep(min(POLL_INTERVAL, remaining))
 
 
+def _go_home(driver: Any, logger: logging.Logger) -> bool:
+    """Press HOME so the phone is left on its launcher. True when pressed."""
+
+    press = getattr(driver, "press_keycode", None)
+    if not callable(press):
+        return False
+    try:
+        press(KEYCODE_HOME)
+        return True
+    except Exception:
+        logger.debug("human activity: HOME key failed", exc_info=True)
+        return False
+
+
 def human_browse(
     driver: Any,
     *,
@@ -226,54 +242,60 @@ def human_browse(
         return max(0.0, deadline - time.monotonic())
 
     log.info("human activity: browsing for %.0fs", total)
-    while time.monotonic() < deadline:
-        if should_stop is not None and should_stop():
-            stats["cancelled"] = True
-            break
-        step = _pick_step(rng)
-        if step in {"scroll", "scroll_back"}:
-            _swipe(
-                driver,
-                width,
-                height,
-                upward=step == "scroll",
-                rng=rng,
-                logger=log,
-            )
-            stats["scrolls"] += 1
-            # Reading/seeing the post before scrolling again.
-            if not _sleep_unless_stopped(
-                min(rng.uniform(1.5, 6.5), remaining()), should_stop
-            ):
+    try:
+        while time.monotonic() < deadline:
+            if should_stop is not None and should_stop():
                 stats["cancelled"] = True
                 break
-        elif step == "watch":
-            stats["watches"] += 1
-            if not _sleep_unless_stopped(
-                min(rng.uniform(6.0, 18.0), remaining()), should_stop
-            ):
-                stats["cancelled"] = True
-                break
-        else:  # back
-            if _at_root(driver, root_activities):
-                # Already on the feed: Back would close the app.
+            step = _pick_step(rng)
+            if step in {"scroll", "scroll_back"}:
                 _swipe(
                     driver,
                     width,
                     height,
-                    upward=True,
+                    upward=step == "scroll",
                     rng=rng,
                     logger=log,
                 )
                 stats["scrolls"] += 1
-            else:
-                _press_back(driver, package, log)
-                stats["backs"] += 1
-            if not _sleep_unless_stopped(
-                min(rng.uniform(1.0, 3.5), remaining()), should_stop
-            ):
-                stats["cancelled"] = True
-                break
+                # Reading/seeing the post before scrolling again.
+                if not _sleep_unless_stopped(
+                    min(rng.uniform(1.5, 6.5), remaining()), should_stop
+                ):
+                    stats["cancelled"] = True
+                    break
+            elif step == "watch":
+                stats["watches"] += 1
+                if not _sleep_unless_stopped(
+                    min(rng.uniform(6.0, 18.0), remaining()), should_stop
+                ):
+                    stats["cancelled"] = True
+                    break
+            else:  # back
+                if _at_root(driver, root_activities):
+                    # Already on the feed: Back would close the app.
+                    _swipe(
+                        driver,
+                        width,
+                        height,
+                        upward=True,
+                        rng=rng,
+                        logger=log,
+                    )
+                    stats["scrolls"] += 1
+                else:
+                    _press_back(driver, package, log)
+                    stats["backs"] += 1
+                if not _sleep_unless_stopped(
+                    min(rng.uniform(1.0, 3.5), remaining()), should_stop
+                ):
+                    stats["cancelled"] = True
+                    break
+
+    finally:
+        # Always leave the phone on its home screen, even after an error
+        # or a cancel, so the next job does not start inside the app.
+        _go_home(driver, log)
 
     stats["seconds"] = round(time.monotonic() - started, 1)
     log.info(

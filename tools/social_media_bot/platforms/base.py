@@ -16,7 +16,12 @@ from urllib.parse import urlsplit
 
 try:
     from .. import humanize
-    from ..errors import PlatformActionNotSupported, PlatformAutomationError
+    from ..errors import (
+        PlatformActionNotSupported,
+        PlatformAutomationError,
+        SessionLostError,
+        is_session_lost,
+    )
     from ..models import (
         STATUS_ALREADY_FOLLOWING,
         STATUS_COMMENTED,
@@ -32,7 +37,12 @@ try:
     )
 except ImportError:  # pragma: no cover - direct module execution
     import humanize  # type: ignore[no-redef]
-    from errors import PlatformActionNotSupported, PlatformAutomationError
+    from errors import (  # type: ignore[no-redef]
+        PlatformActionNotSupported,
+        PlatformAutomationError,
+        SessionLostError,
+        is_session_lost,
+    )
     from models import (
         STATUS_ALREADY_FOLLOWING,
         STATUS_COMMENTED,
@@ -51,6 +61,7 @@ BY_ACCESSIBILITY_ID = "accessibility id"
 BY_CLASS_NAME = "class name"
 BY_ANDROID_UIAUTOMATOR = "-android uiautomator"
 BY_XPATH = "xpath"
+BY_ID = "id"
 
 KEYCODE_ENTER = 66
 POLL_INTERVAL = 0.5
@@ -293,6 +304,14 @@ def element_text(element: Any) -> str:
     return (text or "").strip()
 
 
+def _attribute(element: Any, name: str) -> str:
+    """Attribute value or "" (a stale/vanished element reads as empty)."""
+    try:
+        return element.get_attribute(name) or ""
+    except Exception:
+        return ""
+
+
 def clear_field(element: Any, logger: logging.Logger) -> None:
     try:
         element.clear()
@@ -365,10 +384,178 @@ def wait_for_foreground(
         time.sleep(POLL_INTERVAL)
 
 
-def open_url(driver: Any, url: str, package: str, logger: logging.Logger) -> None:
+#: Labels of the "Open with" sheet and of its one-time confirm button.
+CHOOSER_TITLES = ("Buka dengan", "Open with")
+CHOOSER_ONCE = ("Sekali ini saja", "Just once")
+#: How long to wait for the sheet after a link was opened.
+CHOOSER_WAIT_SECONDS = 1.0
+#: How long the sheet may take to close after the choice was made.
+CHOOSER_CLOSE_SECONDS = 3.0
+
+
+def dismiss_app_chooser(
+    driver: Any,
+    logger: logging.Logger,
+    app_label: str,
+    timeout: Optional[float] = None,
+) -> bool:
+    """Answer an "Open with" sheet by choosing the app once. True if it was open.
+
+    Android shows this sheet when a link matches more than one activity; the
+    app's own entries carry its label. "Selalu"/"Always" is never tapped, so the
+    phone's default app setting is not changed. If no safe choice exists the
+    sheet is closed with Back and an error is raised.
+    """
+
+    wait = CHOOSER_WAIT_SECONDS if timeout is None else timeout
+    deadline = time.monotonic() + wait
+    while find_displayed(driver, text_locators(*CHOOSER_TITLES)) is None:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+
+    once = find_displayed(driver, text_locators(*CHOOSER_ONCE))
+    entry = find_displayed(driver, text_locators(app_label))
+    if once is None and entry is None:
+        press = getattr(driver, "press_keycode", None)
+        if callable(press):
+            press(4)  # KEYCODE_BACK
+        raise PlatformAutomationError(
+            f"an app chooser opened instead of {app_label}; nothing was sent"
+        )
+    logger.info("App chooser open; choosing %s once", app_label)
+    if once is not None and not _is_enabled(once):
+        if entry is None:
+            press = getattr(driver, "press_keycode", None)
+            if callable(press):
+                press(4)  # KEYCODE_BACK
+            raise PlatformAutomationError(
+                f"an app chooser opened without a {app_label} entry; nothing was sent"
+            )
+        # Nothing is highlighted yet: pick the app first, then "Just once"
+        # becomes enabled. Some variants open the app on this first tap.
+        entry.click()
+        time.sleep(0.6)
+        if find_displayed(driver, text_locators(*CHOOSER_TITLES)) is None:
+            return True
+        once = find_displayed(driver, text_locators(*CHOOSER_ONCE))
+    if once is not None and _is_enabled(once):
+        once.click()
+    elif entry is not None:
+        entry.click()
+
+    # The sheet animates away; give it a moment before calling it stuck.
+    deadline = time.monotonic() + CHOOSER_CLOSE_SECONDS
+    while find_displayed(driver, text_locators(*CHOOSER_TITLES)) is not None:
+        if time.monotonic() >= deadline:
+            raise PlatformAutomationError(
+                "the app chooser stayed open; nothing was sent"
+            )
+        time.sleep(0.25)
+    return True
+
+
+def _is_enabled(element: Any) -> bool:
+    """False only when the element reports ``enabled=false``."""
+
+    try:
+        value = element.get_attribute("enabled")
+    except Exception:
+        return True
+    return str(value).lower() != "false"
+
+
+#: FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK for link intents.
+LINK_INTENT_FLAGS = "0x10008000"
+
+
+def restart_on_launcher(
+    driver: Any,
+    execute: Any,
+    package: str,
+    launch_activity: str,
+    logger: logging.Logger,
+) -> bool:
+    """Start the app's launcher activity with a fresh task; True on success.
+
+    After a link was opened with CLEAR_TASK the app's task holds only that
+    screen (e.g. a reel player); the launcher with CLEAR_TASK brings the home
+    feed back. The app is not killed and its login stays.
+    """
+
+    try:
+        execute(
+            "mobile: startActivity",
+            {
+                "action": "android.intent.action.MAIN",
+                "categories": "android.intent.category.LAUNCHER",
+                "component": f"{package}/{launch_activity}",
+                "flags": LINK_INTENT_FLAGS,
+                "wait": True,
+            },
+        )
+    except Exception as exc:
+        if is_session_lost(exc):
+            raise SessionLostError(
+                "the Appium session for this phone has ended "
+                "(another client may have taken the phone); reconnect it"
+            ) from exc
+        logger.debug("launcher restart failed for %s", package, exc_info=True)
+        return False
+    return True
+
+
+def _open_in_link_activity(
+    driver: Any,
+    execute: Any,
+    url: str,
+    package: str,
+    link_activity: str,
+    logger: logging.Logger,
+) -> bool:
+    """Open *url* straight in the app's link handler (no "Open with" sheet).
+
+    NEW_TASK|CLEAR_TASK replaces the app's screen stack, so an app already on
+    its main screen cannot ignore the link (seen with Facebook's feed).
+    """
+
+    try:
+        execute(
+            "mobile: startActivity",
+            {
+                # "component" (-n) goes after the options; "intent" would be
+                # first and make `am` ignore -a/-d/-f.
+                "component": f"{package}/{link_activity}",
+                "action": "android.intent.action.VIEW",
+                "uri": url,
+                "flags": LINK_INTENT_FLAGS,
+                "wait": True,
+            },
+        )
+    except Exception as exc:
+        if is_session_lost(exc):
+            raise SessionLostError(
+                "the Appium session for this phone has ended "
+                "(another client may have taken the phone); reconnect it"
+            ) from exc
+        logger.debug("link activity failed for %s", url, exc_info=True)
+        return False
+    return True
+
+
+def open_url(
+    driver: Any,
+    url: str,
+    package: str,
+    logger: logging.Logger,
+    app_label: str = "",
+    link_activity: str = "",
+) -> None:
     opened = False
     execute = getattr(driver, "execute_script", None)
-    if callable(execute):
+    if callable(execute) and link_activity:
+        opened = _open_in_link_activity(driver, execute, url, package, link_activity, logger)
+    if callable(execute) and not opened:
         attempts = (
             (
                 "mobile: deepLink",
@@ -389,7 +576,12 @@ def open_url(driver: Any, url: str, package: str, logger: logging.Logger) -> Non
                 execute(script, args)
                 opened = True
                 break
-            except Exception:
+            except Exception as exc:
+                if is_session_lost(exc):
+                    raise SessionLostError(
+                        "the Appium session for this phone has ended "
+                        "(another client may have taken the phone); reconnect it"
+                    ) from exc
                 logger.debug("%s failed for %s", script, url, exc_info=True)
 
     if not opened:
@@ -406,6 +598,8 @@ def open_url(driver: Any, url: str, package: str, logger: logging.Logger) -> Non
             f"Could not open {url!r} inside {package}. "
             "Use an app-link URL or a platform deep link."
         )
+    if app_label:
+        dismiss_app_chooser(driver, logger, app_label)
 
 
 def is_result_candidate(element: Any) -> bool:
@@ -523,6 +717,28 @@ class PlatformAdapter:
     #: home screen. Verified for Facebook (``fb://feed``); the other adapters
     #: fall back to simply activating the app when a link is not handled.
     home_links: Tuple[str, ...] = ()
+    #: App activity that handles shared links (e.g. ".IntentUriHandler");
+    #: when set, links open straight in it instead of a generic VIEW intent.
+    link_activity: str = ""
+    #: Launcher activity (e.g. ".LoginActivity"). When set, "go home" starts it
+    #: with CLEAR_TASK, so a task left holding only a post/reel is replaced by
+    #: the home feed (the home deep link does not leave a reel player).
+    launch_activity: str = ""
+    #: Actions that accept ``dry_run=True`` (type and check, never send).
+    dry_run_actions: Tuple[str, ...] = ()
+    #: True when :meth:`read_account` can report the signed-in profile.
+    can_read_account: bool = False
+    #: Re-check the screen after comment/like/save and fail when the action
+    #: did not register. Only enable it once the platform's "done" labels
+    #: (liked_locators, saved_locators, comment list) are verified on a phone.
+    verify_actions: bool = False
+    #: Longest wait for that confirmation (capped by the action timeout).
+    verify_timeout: float = 8.0
+
+    def read_account(self, driver: Any, **kwargs: Any) -> Any:
+        """Return the signed-in profile (read-only); unsupported by default."""
+
+        raise NotImplementedError(f"{self.label} cannot read the signed-in account")
 
     # -- metadata ------------------------------------------------------
     @property
@@ -557,7 +773,11 @@ class PlatformAdapter:
         log = logger or logging.getLogger(f"{self.key}.actions")
         opened = False
         execute = getattr(driver, "execute_script", None)
-        if callable(execute):
+        if callable(execute) and self.launch_activity:
+            opened = restart_on_launcher(
+                driver, execute, self.info.package, self.launch_activity, log
+            )
+        if callable(execute) and not opened:
             for link in self.home_links:
                 try:
                     execute(
@@ -754,9 +974,10 @@ class PlatformAdapter:
         log = logger or logging.getLogger(f"{self.key}.actions")
 
         try:
-            open_url(driver, target_url, self.info.package, log)
+            open_url(driver, target_url, self.info.package, log, self.info.label, self.link_activity)
             wait_for_foreground(driver, self.info.package, timeout, log)
             pause(low, high, log, "opening the post")
+            self.ensure_post_opened(driver, log)
 
             editor = find_displayed(driver, self.comment_editor_locators())
             if editor is None:
@@ -783,6 +1004,8 @@ class PlatformAdapter:
             button_text = submit(
                 driver, self.comment_submit_locators(), log
             )
+            if self.verify_actions:
+                self._confirm_comment(driver, editor, comment_text, timeout, log)
             pause(low, high, log, "sending the comment")
             return CommentResult(
                 target_url, comment_text, STATUS_COMMENTED, button_text
@@ -809,9 +1032,10 @@ class PlatformAdapter:
         low, high = validate_delay_range(delay_range)
         log = logger or logging.getLogger(f"{self.key}.actions")
         try:
-            open_url(driver, target_url, self.info.package, log)
+            open_url(driver, target_url, self.info.package, log, self.info.label, self.link_activity)
             wait_for_foreground(driver, self.info.package, timeout, log)
             pause(low, high, log, "opening the post")
+            self.ensure_post_opened(driver, log)
             # Checked before the like button: a pressed button keeps the same
             # label ("Tombol Suka, ditekan…" vs "Tombol suka…"), so clicking it
             # again would silently *un*like the post while reporting success.
@@ -831,6 +1055,12 @@ class PlatformAdapter:
                     raise PlatformAutomationError("Like button not found")
                 time.sleep(POLL_INTERVAL)
             button.click()
+            if self.verify_actions:
+                self._confirm_state(
+                    driver, self.liked_locators(), timeout,
+                    "the like did not register (the button still shows "
+                    "the post as not liked)",
+                )
             pause(low, high, log, "liking the post")
             return EngagementResult(
                 target_url, "like", STATUS_LIKED, element_text(button)
@@ -857,9 +1087,10 @@ class PlatformAdapter:
         low, high = validate_delay_range(delay_range)
         log = logger or logging.getLogger(f"{self.key}.actions")
         try:
-            open_url(driver, target_url, self.info.package, log)
+            open_url(driver, target_url, self.info.package, log, self.info.label, self.link_activity)
             wait_for_foreground(driver, self.info.package, timeout, log)
             pause(low, high, log, "opening the post")
+            self.ensure_post_opened(driver, log)
             button = find_displayed(driver, self.save_locators())
             if button is None:
                 already = find_displayed(driver, self.saved_locators())
@@ -869,6 +1100,12 @@ class PlatformAdapter:
                     )
                 raise PlatformAutomationError("Save button not found")
             button.click()
+            if self.verify_actions:
+                self._confirm_state(
+                    driver, self.saved_locators(), timeout,
+                    "the save did not register (the button still shows "
+                    "the post as not saved)",
+                )
             pause(low, high, log, "saving the post")
             return EngagementResult(
                 target_url, "save", STATUS_SAVED, element_text(button)
@@ -931,6 +1168,79 @@ class PlatformAdapter:
     ) -> None:
         driver.activate_app(self.info.package)
         wait_for_foreground(driver, self.info.package, timeout, logger)
+
+    def _confirm_state(
+        self,
+        driver: Any,
+        locators: Sequence[Locator],
+        timeout: float,
+        problem: str,
+    ) -> None:
+        """Wait until *locators* show the "done" state, else fail."""
+        try:
+            wait_for_any(
+                driver, locators, min(timeout, self.verify_timeout), problem
+            )
+        except PlatformAutomationError:
+            raise PlatformAutomationError(f"{self.label}: {problem}") from None
+
+    def _confirm_comment(
+        self,
+        driver: Any,
+        editor: Any,
+        text: str,
+        timeout: float,
+        logger: logging.Logger,
+    ) -> None:
+        """Wait until the composer is emptied and the comment is listed.
+
+        Long comments are shortened in the list ("... more"), so only the
+        start of the first line is matched. The composer itself is skipped,
+        otherwise unsent text would count as posted.
+        """
+        snippet = text.strip().splitlines()[0][:30].strip()
+        editor_id = _attribute(editor, "resource-id")
+        deadline = time.monotonic() + min(timeout, self.verify_timeout)
+        in_box = True
+        while True:
+            in_box = snippet in _attribute(editor, "text")
+            if not in_box and self._comment_listed(driver, snippet, editor_id):
+                logger.info("%s: comment is visible on the post", self.label)
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(POLL_INTERVAL)
+        if in_box:
+            problem = "the comment was not sent (the text is still in the comment box)"
+        else:
+            problem = "the comment does not appear on the post after sending"
+        raise PlatformAutomationError(f"{self.label}: {problem}")
+
+    @staticmethod
+    def _comment_listed(driver: Any, snippet: str, editor_id: str) -> bool:
+        for by, value in contains_locators(snippet):
+            try:
+                elements = driver.find_elements(by, value)
+            except Exception:
+                continue
+            for element in elements:
+                if editor_id and _attribute(element, "resource-id") == editor_id:
+                    continue
+                try:
+                    if element.is_displayed():
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def ensure_post_opened(self, driver: Any, logger: logging.Logger) -> None:
+        """Fail when the link landed somewhere other than the post.
+
+        Without this check a link the app does not understand leaves the
+        home feed on screen, and the comment/like/save buttons found there
+        belong to a random feed post. Platforms override it; the default
+        trusts the link.
+        """
 
     # -- locator defaults (override per platform) ----------------------
     def search_entry_locators(self) -> List[Locator]:

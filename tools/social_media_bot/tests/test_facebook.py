@@ -17,8 +17,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import humanize  # noqa: E402
 
-# Typing must be instant in tests: the delays are exercised separately.
-humanize.set_profile(humanize.TypingProfile((0.0, 0.0), (0.0, 0.0)))
+# Typing must be instant in tests: the delays are exercised separately. The
+# profile is restored after this module so other test modules see the default.
+_ORIGINAL_TYPING_PROFILE = humanize.PROFILE
+_ORIGINAL_CHOOSER_WAIT = None
+_ORIGINAL_VERIFY_WAIT = None
+_ORIGINAL_SEND_SETTLE = None
+
+
+def setUpModule():
+    global _ORIGINAL_CHOOSER_WAIT, _ORIGINAL_VERIFY_WAIT, _ORIGINAL_SEND_SETTLE
+    humanize.set_profile(humanize.TypingProfile((0.0, 0.0), (0.0, 0.0)))
+    # Fake drivers never show the chooser; do not wait for it in every test.
+    _ORIGINAL_CHOOSER_WAIT = facebook.CHOOSER_WAIT_SECONDS
+    facebook.CHOOSER_WAIT_SECONDS = 0.0
+    # Fake screens never show the sent text; do not wait for it either.
+    _ORIGINAL_VERIFY_WAIT = facebook.VERIFY_WAIT_SECONDS
+    facebook.VERIFY_WAIT_SECONDS = 0.0
+    # Fake editors clear instantly; do not wait for a send to settle.
+    _ORIGINAL_SEND_SETTLE = facebook.SEND_SETTLE_SECONDS
+    facebook.SEND_SETTLE_SECONDS = 0.0
+
+
+def tearDownModule():
+    humanize.set_profile(_ORIGINAL_TYPING_PROFILE)
+    facebook.CHOOSER_WAIT_SECONDS = _ORIGINAL_CHOOSER_WAIT
+    facebook.VERIFY_WAIT_SECONDS = _ORIGINAL_VERIFY_WAIT
+    facebook.SEND_SETTLE_SECONDS = _ORIGINAL_SEND_SETTLE
 
 import facebook  # noqa: E402
 from facebook import (  # noqa: E402
@@ -347,11 +372,72 @@ def build_comment_elements(
     }
 
 
+def opened_urls(driver):
+    """URLs the code opened, whatever the transport (deepLink or startActivity)."""
+
+    urls = []
+    for script, args in driver.scripts:
+        args = args or {}
+        if script == "mobile: deepLink":
+            urls.append(args.get("url"))
+        elif script == "mobile: startActivity" and "uri" in args:
+            urls.append(args.get("uri"))
+    return urls
+
+
+def returned_to_feed(driver):
+    """True when the code went back to the feed (launcher restart or fb://feed)."""
+
+    for script, args in driver.scripts:
+        args = args or {}
+        if script == "mobile: startActivity" and str(args.get("component", "")).endswith(".LoginActivity"):
+            return True
+    return "fb://feed" in opened_urls(driver)
+
+
 class FollowUserTests(unittest.TestCase):
     def setUp(self):
         sleep_patcher = mock.patch.object(facebook.time, "sleep")
         self.sleep = sleep_patcher.start()
         self.addCleanup(sleep_patcher.stop)
+
+    def test_follow_opens_the_profile_url_when_search_has_no_matching_row(self):
+        elements, refs = build_flow_elements()
+        driver = FakeDriver([e for e in elements if e is not refs["profile"]])
+
+        result = follow_user(driver, "target.account", timeout=0.2)
+
+        self.assertEqual(result.status, facebook.STATUS_FOLLOWED)
+        self.assertIn("https://www.facebook.com/target.account", opened_urls(driver))
+
+    def test_follow_leaves_a_reel_player_even_though_it_has_a_search_button(self):
+        elements, refs = build_flow_elements()
+        driver = FakeDriver(elements)
+        driver.current_activity = "com.facebook.katana.immersiveactivity.ImmersiveActivity"
+
+        def to_feed(*_args, **_kwargs):
+            driver.current_activity = "com.facebook.katana.activity.FbMainTabActivity"
+
+        with mock.patch("facebook._return_to_feed", side_effect=to_feed) as back:
+            result = follow_user(driver, "target.account", timeout=0.2)
+
+        back.assert_called_once()
+        self.assertEqual(result.status, facebook.STATUS_FOLLOWED)
+
+    def test_follow_returns_to_the_feed_when_search_is_missing(self):
+        elements, refs = build_flow_elements()
+        search_entry = refs["search_entry"]
+        driver = FakeDriver([e for e in elements if e is not search_entry])
+
+        def reveal_feed(*_args, **_kwargs):
+            driver.elements.append(search_entry)
+
+        with mock.patch("facebook._return_to_feed", side_effect=reveal_feed) as back:
+            result = follow_user(driver, "target.account", timeout=0.2)
+
+        back.assert_called_once()
+        self.assertEqual(search_entry.clicked, 1)
+        self.assertEqual(result.status, facebook.STATUS_FOLLOWED)
 
     def test_follow_user_happy_path(self):
         elements, refs = build_flow_elements()
@@ -469,6 +555,79 @@ class FollowUserTests(unittest.TestCase):
         self.assertIn("'", literal)
 
 
+class ButtonPrecheckTests(unittest.TestCase):
+    def test_absent_button_needs_no_element_queries(self):
+        driver = FakeDriver([])
+        driver.page_source = '<hierarchy><node text="Postingan baru" content-desc="Postingan baru" /></hierarchy>'
+
+        matching = facebook._locally_matching_locators(driver, facebook._post_button_locators())
+
+        # Only the "starts with Posting" rules can match the screen title, as on
+        # the phone; the exact "Post" button rule must not.
+        self.assertEqual(len(matching), 2)
+        self.assertTrue(all("StartsWith(\"Posting\")" in value for _by, value in matching))
+
+    def test_screen_without_any_label_needs_no_queries(self):
+        driver = FakeDriver([])
+        driver.page_source = '<hierarchy><node text="Kabar" content-desc="" /></hierarchy>'
+
+        self.assertEqual(facebook._locally_matching_locators(driver, facebook._post_button_locators()), [])
+
+    def test_present_button_keeps_only_matching_locators(self):
+        driver = FakeDriver([])
+        driver.page_source = '<hierarchy><node text="Berikutnya" content-desc="" /></hierarchy>'
+
+        matching = facebook._locally_matching_locators(driver, facebook._next_button_locators())
+
+        self.assertTrue(matching)
+        self.assertTrue(all("Berikutnya" in value for _by, value in matching))
+
+    def test_unknown_locator_shapes_fall_back_to_the_phone(self):
+        driver = FakeDriver([])
+        driver.page_source = "<hierarchy />"
+        locators = [(facebook.BY_ANDROID_UIAUTOMATOR, 'new UiSelector().resourceIdMatches(".*send.*")')]
+
+        self.assertIsNone(facebook._locally_matching_locators(driver, locators))
+
+    def test_missing_page_source_falls_back_to_the_phone(self):
+        driver = FakeDriver([])
+        driver.page_source = ""
+
+        self.assertIsNone(facebook._locally_matching_locators(driver, facebook._post_button_locators()))
+
+
+class PostVerificationTests(unittest.TestCase):
+    def setUp(self):
+        sleep_patcher = mock.patch.object(facebook.time, "sleep")
+        sleep_patcher.start()
+        self.addCleanup(sleep_patcher.stop)
+
+    def test_post_not_on_screen_is_unconfirmed_and_not_retried(self):
+        import errors
+
+        elements, refs = build_composer_elements()
+        driver = FakeDriver(elements)
+        # The Post button is on screen, but the published text never shows up.
+        driver.page_source = '<hierarchy><node text="Post" /></hierarchy>'
+
+        with self.assertRaises(errors.UnconfirmedActionError):
+            create_post(driver, "Halo dari phone farm!")
+
+        self.assertEqual(refs["button"].clicked, 1)
+        self.assertEqual(refs["prompt"].clicked, 1)  # one attempt only
+
+    def test_truncated_long_post_still_counts_as_visible(self):
+        long_text = "Halo " * 40
+        shown = long_text[:70] + " … Lihat selengkapnya"
+        driver = FakeDriver([])
+        driver.page_source = f'<hierarchy><android.widget.TextView text="{shown}" /></hierarchy>'
+
+        facebook._verify_text_visible(
+            driver, long_text, logging.getLogger("t"), what="post",
+            prefix_chars=facebook.POST_MATCH_PREFIX, timeout=0,
+        )
+
+
 class CreatePostTests(unittest.TestCase):
     def setUp(self):
         sleep_patcher = mock.patch.object(facebook.time, "sleep")
@@ -490,6 +649,18 @@ class CreatePostTests(unittest.TestCase):
         self.assertEqual(refs["editor"].text, "Halo dari phone farm!")
         self.assertEqual(refs["button"].clicked, 1)
         self.assertEqual(driver.keyboard_hidden, 1)
+
+    def test_create_post_dry_run_never_taps_post(self):
+        elements, refs = build_composer_elements()
+        driver = FakeDriver(elements)
+
+        result = create_post(driver, "Halo uji", dry_run=True)
+
+        self.assertEqual(result.status, facebook.STATUS_DRY_RUN)
+        self.assertFalse(result.posted)
+        self.assertEqual(refs["button"].clicked, 0)
+        self.assertEqual(refs["editor"].text, "")
+        self.assertIn(facebook.KEYCODE_BACK, driver.keycodes)
 
     def test_create_post_supports_indonesian_labels(self):
         elements, refs = build_composer_elements(
@@ -967,6 +1138,110 @@ class CreatePostTests(unittest.TestCase):
         self.assertTrue(result.posted)
         self.assertIn("Halo view", editor.text)
 
+    def test_feed_prompt_button_is_replaced_by_the_real_text_field(self):
+        prompt = FakeElement(text="Apa yang Anda pikirkan?", class_name="android.widget.Button")
+        field = FakeElement(class_name="android.widget.EditText")
+        driver = FakeDriver([field])
+
+        found = facebook._live_post_editor(driver, prompt, 0.1, logging.getLogger("t"))
+
+        self.assertIs(found, field)
+
+    def test_post_typing_continues_when_the_placeholder_handle_goes_stale(self):
+        # On the phone the editor handle is found through the placeholder text;
+        # once the first word replaces the placeholder, that handle is stale.
+        class StaleElementReferenceException(Exception):
+            pass
+
+        field = FakeElement(class_name="android.widget.EditText")
+
+        class PlaceholderHandle(FakeElement):
+            def send_keys(self, value):
+                if field.text:
+                    raise StaleElementReferenceException("placeholder is gone")
+                field.text = value
+
+        handle = PlaceholderHandle(class_name="android.widget.EditText")
+        feed_pill = FakeElement(
+            text="Apa yang Anda pikirkan?", class_name="android.widget.EditText"
+        )
+        driver = FakeDriver([feed_pill, field])
+
+        with mock.patch.object(humanize, "PROFILE", humanize.TypingProfile()), \
+                mock.patch("humanize.time.sleep"), \
+                mock.patch.object(facebook, "_clear", side_effect=lambda el, log: setattr(el, "text", "") if el is field else None):
+            rebound = None
+            try:
+                humanize.human_type(handle, "hello semuanya, selamat sore")
+            except StaleElementReferenceException as exc:
+                self.assertTrue(facebook._is_stale_element(exc))
+                rebound = facebook._rebind_typed_field(driver, "hello semuanya, selamat sore")
+
+        self.assertIs(rebound, field)
+        self.assertEqual(feed_pill.text, "Apa yang Anda pikirkan?")
+
+    def test_stale_post_field_is_retried_once_before_submitting(self):
+        class StaleElementReferenceException(Exception):
+            pass
+
+        calls = []
+
+        def flaky(driver, text, package, timeout, low, high, log, state):
+            calls.append(1)
+            if len(calls) == 1:
+                raise StaleElementReferenceException("stale")
+            return facebook.PostResult(text, facebook.STATUS_POSTED, "Posting")
+
+        with mock.patch("facebook._publish_post", side_effect=flaky):
+            result = create_post(FakeDriver([]), "Halo", delay_range=(0, 0))
+
+        self.assertTrue(result.posted)
+        self.assertEqual(len(calls), 2)
+
+    def test_stale_after_submit_is_not_retried(self):
+        class StaleElementReferenceException(Exception):
+            pass
+
+        calls = []
+
+        def submitted_then_stale(driver, text, package, timeout, low, high, log, state):
+            calls.append(1)
+            state["submitted"] = True
+            raise StaleElementReferenceException("stale after Post")
+
+        with mock.patch("facebook._publish_post", side_effect=submitted_then_stale):
+            with self.assertRaises(FacebookAutomationError):
+                create_post(FakeDriver([]), "Halo", delay_range=(0, 0))
+
+        self.assertEqual(len(calls), 1)
+
+    def test_open_composer_with_text_in_an_autocomplete_field_is_reused(self):
+        # The 2026 composer field is an AutoCompleteTextView; with a draft in it
+        # there is no placeholder, so only the class can identify it.
+        title = FakeElement(text="Postingan baru", content_desc="Postingan baru")
+        field = FakeElement(
+            text="teks lama", class_name="android.widget.AutoCompleteTextView"
+        )
+        driver = FakeDriver([title, field])
+
+        editor = facebook._reuse_open_composer(driver, 0.1, logging.getLogger("t"))
+
+        self.assertIs(editor, field)
+
+    def test_post_preview_left_open_is_backed_out_of(self):
+        driver = FakeDriver([])
+        driver.current_activity = "com.facebook.composer.preview.activity.ComposerPreviewActivity"
+
+        self.assertTrue(facebook._leave_composer_preview(driver, logging.getLogger("t")))
+        self.assertEqual(driver.keycodes, [facebook.KEYCODE_BACK])
+
+    def test_feed_is_not_touched_by_the_preview_check(self):
+        driver = FakeDriver([])
+        driver.current_activity = "com.facebook.katana.LoginActivity"
+
+        self.assertFalse(facebook._leave_composer_preview(driver, logging.getLogger("t")))
+        self.assertEqual(driver.keycodes, [])
+
     def test_create_post_saves_ui_dump_when_it_fails(self):
         driver = FakeDriver([])
         driver.page_source = "<hierarchy rotation='0' />"
@@ -1025,9 +1300,7 @@ class CreatePostTests(unittest.TestCase):
         self.assertEqual(editor.text, "Halo dari draf")
         self.assertEqual(button.clicked, 1)
         # The composer was already open, so there was no need to reset the feed.
-        self.assertFalse(
-            any(script == "mobile: deepLink" for script, _args in driver.scripts)
-        )
+        self.assertEqual(opened_urls(driver), [])
 
     def test_create_post_returns_to_the_feed_when_the_composer_is_missing(self):
         prompt = FakeElement(
@@ -1048,9 +1321,10 @@ class CreatePostTests(unittest.TestCase):
         class FeedAfterDeepLink(FakeDriver):
             def execute_script(self, script, args=None):
                 super().execute_script(script, args)
+                args = args or {}
                 if (
-                    script == "mobile: deepLink"
-                    and (args or {}).get("url") == "fb://feed"
+                    args.get("url", args.get("uri")) == "fb://feed"
+                    or str(args.get("component", "")).endswith(".LoginActivity")
                 ):
                     prompt.displayed = True
 
@@ -1060,10 +1334,7 @@ class CreatePostTests(unittest.TestCase):
             result = create_post(driver, "Halo feed", timeout=0.5)
 
         self.assertTrue(result.posted)
-        self.assertIn(
-            ("mobile: deepLink", {"url": "fb://feed", "package": "com.facebook.katana", "waitForLaunch": True}),
-            driver.scripts,
-        )
+        self.assertTrue(returned_to_feed(driver))
         self.assertEqual(editor.text, "Halo feed")
 
     def test_create_post_taps_the_home_tab_to_reach_the_composer(self):
@@ -1214,7 +1485,7 @@ class CreatePostTests(unittest.TestCase):
         self.assertIn("Apa yang Anda pikirkan", searches[0])
         self.assertNotIn("\\", searches[0])
         # The deep-link recovery was not needed
-        self.assertNotIn("mobile: deepLink", [name for name, _ in driver.scripts])
+        self.assertEqual(opened_urls(driver), [])
 
     def test_create_post_scrolls_the_feed_when_the_composer_is_off_screen(self):
         prompt = FakeElement(
@@ -1431,6 +1702,298 @@ class CreatePostTests(unittest.TestCase):
         self.assertGreaterEqual(self.sleep.call_args_list.count(mock.call(5.0)), 4)
 
 
+class CommentVerificationTests(unittest.TestCase):
+    XML_WITH_COMMENT = (
+        '<hierarchy><android.widget.Button text="Ketawa karena konten lucu" '
+        'content-desc="" /></hierarchy>'
+    )
+    XML_WITHOUT = '<hierarchy><android.widget.Button text="lucu" /></hierarchy>'
+
+    def test_visible_comment_passes(self):
+        driver = FakeDriver([])
+        driver.page_source = self.XML_WITH_COMMENT
+
+        facebook._verify_comment_posted(
+            driver, "Ketawa karena konten lucu", logging.getLogger("t"), timeout=0
+        )
+
+    def test_comment_not_in_list_raises(self):
+        driver = FakeDriver([])
+        driver.page_source = self.XML_WITHOUT
+
+        with self.assertRaises(FacebookAutomationError) as ctx:
+            facebook._verify_comment_posted(
+                driver, "Ketawa karena konten lucu", logging.getLogger("t"), timeout=0
+            )
+        self.assertIn("did not appear", str(ctx.exception))
+
+    def test_comment_keeps_the_unconfirmed_type_for_the_caller(self):
+        import errors
+
+        driver = FakeDriver([])
+        with mock.patch(
+            "facebook._submit_post_comment",
+            side_effect=errors.UnconfirmedActionError("sent but not visible"),
+        ), mock.patch("facebook._capture_failure_artifacts", return_value="dump.xml"):
+            with self.assertRaises(errors.UnconfirmedActionError):
+                comment_on_post(driver, "https://www.facebook.com/x/posts/1", "Halo",
+                                delay_range=(0, 0), timeout=0.1)
+
+    def test_unreadable_screen_skips_the_check(self):
+        driver = FakeDriver([])
+        driver.page_source = None  # the screen cannot be read
+
+        facebook._verify_comment_posted(
+            driver, "Ketawa karena konten lucu", logging.getLogger("t"), timeout=0
+        )
+
+
+class SessionLostTests(unittest.TestCase):
+    def test_dead_session_is_reported_instead_of_a_url_error(self):
+        import errors
+
+        driver = FakeDriver([])
+
+        def dead(script, args=None):
+            raise Exception("invalid session id: A session is either terminated or not started")
+
+        driver.execute_script = dead
+
+        with self.assertRaises(errors.SessionLostError) as ctx:
+            facebook._open_url(driver, "https://www.facebook.com/photo/?fbid=1", "com.facebook.katana", logging.getLogger("t"))
+        self.assertIn("session", str(ctx.exception))
+
+
+class AppChooserTests(unittest.TestCase):
+    def test_open_with_sheet_is_resolved_to_the_facebook_entry(self):
+        class Entry(FakeElement):
+            clicked = 0
+
+            def click(self):
+                self.clicked += 1
+
+        class ChoosesOnTap(FakeElement):
+            """Tapping 'Sekali ini saja' dismisses the chooser sheet."""
+
+            def __init__(self, live, **kwargs):
+                super().__init__(**kwargs)
+                self.live = live
+
+            def click(self):
+                self.live[:] = [e for e in self.live if e.text != "Buka dengan"]
+
+        title = FakeElement(text="Buka dengan")
+        entry = Entry(text="Facebook", class_name="android.widget.TextView")
+        driver = FakeDriver([title, entry])
+        driver.elements.append(
+            ChoosesOnTap(driver.elements, text="Sekali ini saja",
+                         class_name="android.widget.Button")
+        )
+
+        self.assertTrue(
+            facebook._dismiss_app_chooser(driver, logging.getLogger("t"), timeout=0.1)
+        )
+        self.assertEqual(entry.clicked, 0)
+
+    def test_disabled_just_once_button_is_enabled_by_picking_facebook_first(self):
+        # Seen on a second S10: nothing is highlighted, "Sekali ini saja" is
+        # disabled until the Facebook entry is tapped.
+        driver = FakeDriver([])
+        title = FakeElement(text="Buka dengan")
+
+        class OnceButton(FakeElement):
+            enabled_now = False
+
+            def get_attribute(self, name):
+                if name == "enabled":
+                    return "true" if self.enabled_now else "false"
+                return super().get_attribute(name)
+
+            def click(self):
+                self.clicked += 1
+                if self.enabled_now:
+                    driver.elements[:] = []  # the sheet closes
+
+        once = OnceButton(text="Sekali ini saja", class_name="android.widget.Button")
+
+        class Entry(FakeElement):
+            def click(self):
+                self.clicked += 1
+                once.enabled_now = True
+
+        entry = Entry(text="Facebook", class_name="android.widget.TextView")
+        driver.elements = [title, entry, once]
+
+        with mock.patch.object(facebook.time, "sleep"):
+            self.assertTrue(facebook._dismiss_app_chooser(driver, logging.getLogger("t"), timeout=0.1))
+
+        self.assertEqual(entry.clicked, 1)
+        self.assertEqual(once.clicked, 1)
+        self.assertEqual(driver.elements, [])
+
+    def test_no_chooser_means_no_tap_and_no_wait_error(self):
+        driver = FakeDriver([])
+
+        self.assertFalse(
+            facebook._dismiss_app_chooser(driver, logging.getLogger("t"), timeout=0.1)
+        )
+
+    def test_chooser_without_facebook_entry_raises_and_goes_back(self):
+        title = FakeElement(text="Buka dengan")
+        driver = FakeDriver([title])
+
+        with self.assertRaises(FacebookAutomationError):
+            facebook._dismiss_app_chooser(driver, logging.getLogger("t"), timeout=0.1)
+        self.assertEqual(driver.keycodes, [facebook.KEYCODE_BACK])
+
+
+class TypedTextVerificationTests(unittest.TestCase):
+    URL = "https://www.facebook.com/example/posts/1234567890"
+
+    def test_truncated_field_text_is_not_sent(self):
+        class ReplacingEditor(FakeElement):
+            def send_keys(self, value):
+                # Reproduces the bug: the field keeps only the last word.
+                self.text = value.split()[-1] if value.split() else value
+
+        editor = ReplacingEditor(class_name="android.widget.AutoCompleteTextView")
+        send = SubmitOnClickElement(
+            editor, text="Kirim", content_desc="Kirim",
+            class_name="android.widget.Button",
+        )
+        driver = FakeDriver([editor, send])
+
+        with mock.patch("humanize.time.sleep"):
+            with self.assertRaises(FacebookAutomationError) as ctx:
+                facebook._submit_post_comment(
+                    driver, self.URL, "Ketawa karena konten lucu", "com.facebook.katana",
+                    0.1, 0, 0, logging.getLogger("t"), action="comment",
+                )
+
+        self.assertIn("nothing was sent", str(ctx.exception))
+        self.assertEqual(send.clicked, 0)
+
+    def test_normalize_typed_ignores_whitespace_differences(self):
+        self.assertEqual(
+            facebook._normalize_typed("Halo  dunia\n"), facebook._normalize_typed("Halo dunia")
+        )
+
+
+class CommentEditorClassTests(unittest.TestCase):
+    def test_reel_comment_field_is_an_autocomplete_text_view(self):
+        # Reel comments sheet: "Tulis komentar..." is an AutoCompleteTextView.
+        field = FakeElement(
+            class_name="android.widget.AutoCompleteTextView",
+            content_desc="Tulis komentar...",
+        )
+        driver = FakeDriver([field])
+
+        found = facebook._find_displayed(driver, facebook._comment_editor_locators())
+
+        self.assertIs(found, field)
+
+
+class SendDetectionTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch("facebook.time.sleep")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_placeholder_in_an_empty_field_counts_as_sent(self):
+        editor = FakeElement(class_name="android.widget.AutoCompleteTextView", text="Tulis komentar...")
+        driver = FakeDriver([editor])
+
+        self.assertTrue(facebook._comment_sent(driver, editor, logging.getLogger("t"), "foto yang bagus sekali"))
+
+    def test_field_still_holding_the_comment_is_not_sent(self):
+        editor = FakeElement(class_name="android.widget.AutoCompleteTextView", text="foto yang bagus sekali")
+        driver = FakeDriver([editor])
+
+        self.assertFalse(facebook._comment_sent(driver, editor, logging.getLogger("t"), "foto yang bagus sekali"))
+
+    def test_successful_send_tap_is_not_followed_by_a_second_tap_or_enter(self):
+        editor = FakeElement(class_name="android.widget.AutoCompleteTextView", text="foto yang bagus sekali")
+
+        class ClearsToPlaceholder(FakeElement):
+            def click(self):
+                self.clicked += 1
+                editor.text = "Tulis komentar..."
+
+        send = ClearsToPlaceholder(text="Kirim", content_desc="Kirim", class_name="android.widget.Button")
+        driver = FakeDriver([editor, send])
+
+        with mock.patch.object(facebook, "_tap_center") as tap_center:
+            method = facebook._submit_comment(driver, editor, logging.getLogger("t"), "foto yang bagus sekali")
+
+        self.assertEqual(method, "Kirim")
+        self.assertEqual(send.clicked, 1)
+        tap_center.assert_not_called()
+        self.assertNotIn(facebook.KEYCODE_ENTER, driver.keycodes)
+
+
+class CommentSortMenuTests(unittest.TestCase):
+    def _menu(self):
+        return [
+            FakeElement(text="Paling relevan", class_name="android.widget.TextView"),
+            FakeElement(text="Terbaru", class_name="android.widget.TextView"),
+            FakeElement(text="Semua komentar", class_name="android.widget.TextView"),
+        ]
+
+    def test_open_sort_menu_is_closed_with_back(self):
+        driver = FakeDriver(self._menu())
+        driver.press_keycode = lambda code: (driver.keycodes.append(code), setattr(driver, "elements", []))
+
+        closed = facebook._dismiss_comment_sort_menu(driver, logging.getLogger("t"))
+
+        self.assertTrue(closed)
+        self.assertEqual(driver.keycodes, [facebook.KEYCODE_BACK])
+
+    def test_no_sort_menu_means_nothing_is_pressed(self):
+        driver = FakeDriver([])
+
+        self.assertFalse(facebook._dismiss_comment_sort_menu(driver, logging.getLogger("t")))
+        self.assertEqual(driver.keycodes, [])
+
+    def test_bottom_bar_is_not_tapped_while_sort_menu_is_open(self):
+        driver = FakeDriver(self._menu())
+        driver.press_keycode = lambda code: None  # menu stays open
+
+        with mock.patch("facebook._tap_ratio") as tap_ratio:
+            result = facebook._tap_bottom_comment_bar(
+                driver, 1.0, 0.0, 0.0, logging.getLogger("t")
+            )
+
+        self.assertIsNone(result)
+        tap_ratio.assert_not_called()
+
+
+class CommentSentTests(unittest.TestCase):
+    def test_stale_editor_with_text_still_on_screen_is_not_sent(self):
+        class StaleEditor:
+            def is_displayed(self):
+                raise RuntimeError("stale element")
+
+            def get_attribute(self, name):
+                raise RuntimeError("stale element")
+
+        live = FakeElement(class_name="android.widget.EditText", text="Halo")
+        driver = FakeDriver([live])
+
+        with mock.patch("facebook.time.sleep"):
+            sent = facebook._comment_sent(driver, StaleEditor(), logging.getLogger("t"))
+
+        self.assertFalse(sent)
+
+    def test_composer_closed_counts_as_sent(self):
+        editor = FakeElement(class_name="android.widget.EditText", displayed=False)
+        driver = FakeDriver([])
+
+        with mock.patch("facebook.time.sleep"):
+            sent = facebook._comment_sent(driver, editor, logging.getLogger("t"))
+
+        self.assertTrue(sent)
+
+
 class CommentOnPostTests(unittest.TestCase):
     URL = "https://www.facebook.com/example/posts/1234567890"
 
@@ -1438,6 +2001,18 @@ class CommentOnPostTests(unittest.TestCase):
         sleep_patcher = mock.patch.object(facebook.time, "sleep")
         self.sleep = sleep_patcher.start()
         self.addCleanup(sleep_patcher.stop)
+
+    def test_comment_dry_run_types_checks_and_clears_without_sending(self):
+        elements, refs = build_comment_elements()
+        driver = FakeDriver(elements)
+
+        result = comment_on_post(driver, self.URL, "Nice post!", dry_run=True)
+
+        self.assertEqual(result.status, facebook.STATUS_DRY_RUN)
+        self.assertFalse(result.commented)
+        self.assertEqual(refs["send_button"].clicked, 0)
+        self.assertEqual(refs["editor"].text, "")
+        self.assertNotIn(66, driver.keycodes)
 
     def test_comment_on_post_happy_path(self):
         elements, refs = build_comment_elements()
@@ -1453,14 +2028,19 @@ class CommentOnPostTests(unittest.TestCase):
         self.assertEqual(refs["editor"].text, "Nice post!")
         self.assertEqual(refs["send_button"].clicked, 1)
         self.assertEqual(refs["comment_button"].clicked, 0)
-        self.assertEqual(driver.scripts[0][0], "mobile: deepLink")
+        # Facebook links go straight to its link handler (no "Open with" sheet).
         self.assertEqual(
-            driver.scripts[0][1],
-            {
-                "url": self.URL,
-                "package": "com.facebook.katana",
-                "waitForLaunch": True,
-            },
+            driver.scripts[0],
+            (
+                "mobile: startActivity",
+                {
+                    "component": "com.facebook.katana/.IntentUriHandler",
+                    "action": "android.intent.action.VIEW",
+                    "uri": self.URL,
+                    "flags": "0x10008000",
+                    "wait": True,
+                },
+            ),
         )
 
     def test_comment_opens_the_comment_box_when_editor_is_hidden(self):
@@ -1482,7 +2062,7 @@ class CommentOnPostTests(unittest.TestCase):
         result = comment_on_post(driver, deep_link, "Halo")
 
         self.assertEqual(result.target_url, deep_link)
-        self.assertEqual(driver.scripts[0][1]["url"], deep_link)
+        self.assertEqual(opened_urls(driver)[0], deep_link)
 
     def test_comment_strips_the_locale_from_group_photo_urls(self):
         url = (
@@ -1497,12 +2077,7 @@ class CommentOnPostTests(unittest.TestCase):
         self.assertNotIn("locale=", result.target_url)
         self.assertIn("fbid=2593531931169247", result.target_url)
         self.assertIn("set=g.723801920258683", result.target_url)
-        opened = next(
-            args["url"]
-            for script, args in driver.scripts
-            if script == "mobile: deepLink"
-        )
-        self.assertEqual(opened, result.target_url)
+        self.assertEqual(opened_urls(driver)[0], result.target_url)
 
     def test_comment_canonicalizes_a_photo_url_without_trailing_slash(self):
         url = (
@@ -1589,6 +2164,35 @@ class CommentOnPostTests(unittest.TestCase):
         self.assertEqual(button.clicked, 1)
         self.assertEqual(editor.text, "Halo hitung")
         self.assertEqual(send.clicked, 1)
+
+    def test_comment_never_taps_a_reply_button_on_someone_elses_comment(self):
+        # The reel comments sheet shows "Balas" on every comment row; tapping
+        # it replies to that comment instead of the post.
+        labels = {
+            (facebook.BY_ANDROID_UIAUTOMATOR, 'new UiSelector().text("Balas")'),
+            (facebook.BY_ANDROID_UIAUTOMATOR, 'new UiSelector().text("Reply")'),
+        }
+        for locator in facebook._comment_button_locators():
+            self.assertNotIn(locator, labels)
+
+    def test_comment_refuses_to_send_into_reply_mode_composer(self):
+        editor = FakeElement(class_name="android.widget.EditText")
+        banner = FakeElement(
+            text="Membalas Helly Helarion · Batal",
+            class_name="android.widget.TextView",
+        )
+        send = SubmitOnClickElement(
+            editor, text="Kirim", content_desc="Kirim",
+            class_name="android.widget.Button",
+        )
+        driver = FakeDriver([banner, editor, send])
+
+        with self.assertRaises(FacebookAutomationError) as ctx:
+            comment_on_post(driver, self.URL, "Halo", delay_range=(0, 0), timeout=0.1)
+
+        self.assertIn("reply mode", str(ctx.exception))
+        self.assertEqual(editor.text, "")
+        self.assertEqual(send.clicked, 0)
 
     def test_comment_supports_indonesian_send_label(self):
         elements, refs = build_comment_elements(send_text="Kirim")
@@ -1796,13 +2400,7 @@ class ReplyPostTests(unittest.TestCase):
                 self.assertEqual(result.status, facebook.STATUS_REPLIED)
                 self.assertNotIn("locale=", result.target_url)
                 self.assertEqual(refs["editor"].text, "Balasan")
-                self.assertTrue(
-                    any(
-                        script == "mobile: deepLink"
-                        and (args or {}).get("url") == result.target_url
-                        for script, args in driver.scripts
-                    )
-                )
+                self.assertIn(result.target_url, opened_urls(driver))
 
     def test_reply_taps_the_write_a_comment_placeholder(self):
         editor = FakeElement(
@@ -2280,6 +2878,18 @@ class SwitchAccountTests(unittest.TestCase):
         with self.assertRaises(FacebookAutomationError):
             facebook.parse_account_rows("<hierarchy>")
 
+    def test_read_account_reports_profiles_without_switching(self):
+        driver = SwitchDriver(active="Jerry Atma")
+
+        result = facebook.read_account(driver, timeout=0.1, delay_range=(0, 0))
+
+        self.assertEqual(result.account, "Jerry Atma")
+        self.assertEqual(
+            result.accounts,
+            ("Jerry Atma", "Bernard Algozhali", "Mira Angelitha", "Pinehas Asdar"),
+        )
+        self.assertEqual(driver.taps, [])
+
     def test_switch_account_next_rotates_to_the_least_recently_used(self):
         """The active profile is listed first and last-used is second.
 
@@ -2341,8 +2951,14 @@ class SwitchAccountTests(unittest.TestCase):
                 pass
 
             def execute_script(self, script, args=None):
-                if script == "mobile: deepLink":
-                    self.deep_links.append((args or {}).get("url"))
+                args = args or {}
+                link = args.get("url") if script == "mobile: deepLink" else (
+                    args.get("uri") if script == "mobile: startActivity" else None
+                )
+                if script == "mobile: startActivity" and str(args.get("component", "")).endswith(".LoginActivity"):
+                    link = "fb://feed"  # the launcher restart opens the feed
+                if link is not None:
+                    self.deep_links.append(link)
                     self.set_phase("home")
                     return None
                 return super().execute_script(script, args)
