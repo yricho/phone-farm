@@ -53,35 +53,46 @@ from typing import (
     Tuple,
     Union,
 )
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 try:  # Optional: re-encode live screen frames as small JPEGs.
     from PIL import Image as _PILImage
 except Exception:  # pragma: no cover - missing, or DLL blocked by policy
     _PILImage = None
 
+try:  # Optional: decode H.264 from `adb screenrecord` (fast live screen).
+    import av as _av
+except Exception:  # pragma: no cover - not installed
+    _av = None
+
 try:  # Support both package and direct-script execution.
     from .console import configure_stdio
-    from .errors import PlatformActionNotSupported
-    from .facebook import comment_on_post, create_post, follow_user
+    from .errors import PlatformActionNotSupported, UnconfirmedActionError
+    from .facebook import artifact_dir, comment_on_post, create_post, follow_user
     from .generate_rack import parse_adb_devices, run_adb
     from .human_activity import DEFAULT_SECONDS as HUMAN_ACTIVITY_SECONDS
     from .human_activity import human_browse
     from .platforms import PlatformAdapter, PlatformInfo, default_platforms
     from .post_generator import MAX_BATCH as MAX_GENERATED_TEXTS
     from .post_generator import PostTextGenerator
+    from .ai_text import API_KEY_ENV as AI_KEY_ENV
+    from .ai_text import AiTextError
+    from .ai_text import from_env as ai_text_from_env
     from .rack import Rack, DeviceSpec, load_rack
     from .social_media_bot import DeviceNotConnectedError, SocialMediaBot
 except ImportError:  # pragma: no cover - direct script execution
     from console import configure_stdio
-    from errors import PlatformActionNotSupported
-    from facebook import comment_on_post, create_post, follow_user
+    from errors import PlatformActionNotSupported, UnconfirmedActionError
+    from facebook import artifact_dir, comment_on_post, create_post, follow_user
     from generate_rack import parse_adb_devices, run_adb
     from human_activity import DEFAULT_SECONDS as HUMAN_ACTIVITY_SECONDS
     from human_activity import human_browse
     from platforms import PlatformAdapter, PlatformInfo, default_platforms
     from post_generator import MAX_BATCH as MAX_GENERATED_TEXTS
     from post_generator import PostTextGenerator
+    from ai_text import API_KEY_ENV as AI_KEY_ENV
+    from ai_text import AiTextError
+    from ai_text import from_env as ai_text_from_env
     from rack import Rack, DeviceSpec, load_rack
     from social_media_bot import DeviceNotConnectedError, SocialMediaBot
 
@@ -107,6 +118,12 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 #: Longest per-device error shown inside a connect job message.
 CONNECT_ERROR_LIMIT = 180
+#: Seconds the ADB/Appium probe shown in /api/status is reused.
+DEVICE_HEALTH_TTL = 5.0
+#: Failure dumps that /api/artifacts/<name> may serve.
+ARTIFACT_NAME = re.compile(r"^[A-Za-z0-9_-]+-\d{8}-\d{6}\.(png|xml)$")
+#: How long a "session restored" badge stays on a tile.
+RECONNECT_BADGE_SECONDS = 10 * 60
 
 
 def _short_error(message: Optional[str], limit: int = CONNECT_ERROR_LIMIT) -> str:
@@ -859,6 +876,163 @@ ACTION_METHODS: Dict[str, str] = {
 }
 
 
+class ScreenrecordFrameSource:
+    """Live frames from ``adb screenrecord`` decoded in-process with PyAV.
+
+    ``screencap`` ships ~10 MB of raw pixels per frame (about 0.9 s over USB on
+    a 1080p phone), so the live panel was limited to ~1 fps. ``screenrecord``
+    streams compressed H.264 (~60 KB/s) and only emits frames when the screen
+    changes. A reader thread feeds the bytes into a PyAV H.264 decoder and keeps
+    the newest decoded frame; JPEG encoding happens lazily in :meth:`capture`,
+    so frames that nobody displays are never encoded.
+
+    ``screenrecord`` stops after its time limit, so the reader restarts it.
+    Remote devices never produce output: after a few failed starts the source
+    pauses for :data:`ADB_RETRY_SECONDS` and :meth:`capture` returns ``None``,
+    letting the next frame source take over.
+    """
+
+    #: Width of the emitted JPEG; the live panel never shows more than this.
+    WIDTH = 540
+    #: Device-side encoder bit rate (bits/s); enough for a clean small preview.
+    BIT_RATE = 2_000_000
+    #: screenrecord time limit per run (the device caps it at 180 s).
+    TIME_LIMIT = 170
+    #: Failed starts in a row before the source pauses.
+    MAX_START_FAILURES = 3
+    CHUNK = 65536
+
+    def __init__(
+        self,
+        udid: str,
+        *,
+        adb: str = "adb",
+        quality: int = DEFAULT_STREAM_QUALITY,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.udid = udid
+        self._adb = adb
+        self._quality = quality
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._latest: Any = None
+        self._latest_id = 0
+        self._jpeg: Optional[bytes] = None
+        self._jpeg_id = -1
+        self._closed = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._proc: Optional[subprocess.Popen] = None
+        self._retry_at = 0.0
+
+    @staticmethod
+    def available() -> bool:
+        """True when PyAV (decoder) and Pillow (JPEG encoder) are installed."""
+        return _av is not None and _PILImage is not None
+
+    def capture(self) -> Optional[bytes]:
+        """Latest frame as JPEG bytes (same object until a new frame)."""
+        self._ensure_started()
+        with self._lock:
+            if self._latest is None:
+                return None
+            if self._jpeg_id == self._latest_id:
+                return self._jpeg
+            frame, frame_id = self._latest, self._latest_id
+        jpeg = self._encode(frame)
+        with self._lock:
+            self._jpeg = jpeg
+            self._jpeg_id = frame_id
+        return jpeg
+
+    def close(self) -> None:
+        self._closed.set()
+        self._kill()
+
+    def _ensure_started(self) -> None:
+        if self._thread is not None or self._closed.is_set():
+            return
+        if self._clock() < self._retry_at:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name=f"screenrecord-{self.udid}", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        failures = 0
+        try:
+            while not self._closed.is_set():
+                if self._run_once():
+                    failures = 0
+                else:
+                    failures += 1
+                    if failures >= self.MAX_START_FAILURES:
+                        self._retry_at = self._clock() + ADB_RETRY_SECONDS
+                        return
+                time.sleep(0.5)
+        finally:
+            self._kill()
+            self._thread = None
+
+    def _run_once(self) -> bool:
+        """One screenrecord run; True when at least one frame was decoded."""
+        command = [
+            self._adb, "-s", self.udid, "exec-out", "screenrecord",
+            "--output-format=h264",
+            "--bit-rate", str(self.BIT_RATE),
+            "--time-limit", str(self.TIME_LIMIT), "-",
+        ]
+        try:
+            proc = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            )
+        except OSError:
+            return False
+        self._proc = proc
+        codec = _av.CodecContext.create("h264", "r")
+        got = False
+        try:
+            while not self._closed.is_set():
+                chunk = proc.stdout.read1(self.CHUNK)
+                if not chunk:
+                    break
+                try:
+                    for packet in codec.parse(chunk):
+                        for frame in codec.decode(packet):
+                            got = True
+                            with self._lock:
+                                self._latest = frame
+                                self._latest_id += 1
+                except Exception:
+                    # Corrupt bytes (e.g. mid-GOP start): reset the decoder
+                    codec = _av.CodecContext.create("h264", "r")
+        finally:
+            self._kill()
+        return got
+
+    def _encode(self, frame: Any) -> bytes:
+        width = min(self.WIDTH, frame.width)
+        height = max(2, round(frame.height * width / frame.width) // 2 * 2)
+        image = frame.reformat(width=width, height=height, format="rgb24").to_image()
+        output = io.BytesIO()
+        image.save(output, "JPEG", quality=self._quality)
+        return output.getvalue()
+
+    def _kill(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+
+
 class _LegacyPlatform(PlatformAdapter):
     """Adapter used when tests/embedders inject a plain action mapping."""
 
@@ -1108,7 +1282,8 @@ class DeviceStream:
                     # Upstream MJPEG hands back the same object until a new
                     # frame arrives; skip those instead of re-sending them
                     if raw is not None and not (
-                        name == "mjpeg" and raw is self._last_raw
+                        name in ("mjpeg", "screenrecord")
+                        and raw is self._last_raw
                     ):
                         encoded = self._encoder.encode(raw)
                 except Exception:  # device dropped or Appium is busy
@@ -1132,7 +1307,13 @@ class DeviceStream:
                         self._condition.notify_all()
                         return
 
-                period = self.MJPEG_POLL if name == "mjpeg" else self.interval
+                # Pushed sources (MJPEG, screenrecord) are polled quickly; the
+                # identity check above skips frames that have not changed.
+                period = (
+                    self.MJPEG_POLL
+                    if name in ("mjpeg", "screenrecord")
+                    else self.interval
+                )
                 elapsed = self._clock() - started
                 time.sleep(max(0.02, period - elapsed))
         finally:
@@ -1274,7 +1455,11 @@ class ScreenStreamManager:
             return []
         # The adb probe runs lazily inside the stream thread, so opening a live
         # view never blocks on adb (remote GADS devices are not attached).
-        sources: List[Tuple[str, Any]] = [("adb", self._grabber(udid))]
+        sources: List[Tuple[str, Any]] = []
+        if ScreenrecordFrameSource.available():
+            # Continuous H.264 stream: the fastest source once it has a frame
+            sources.append(("screenrecord", ScreenrecordFrameSource(udid, adb=self._adb)))
+        sources.append(("adb", self._grabber(udid)))
         if self.mjpeg_url:
             headers = {}
             if self._mjpeg_token:
@@ -1350,6 +1535,29 @@ class _JobCancelled(Exception):
         self.result = result
 
 
+def _target_key_for(value: Any) -> str:
+    """Normalize a URL or username so the same target always gets the same key."""
+
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" in text or text.startswith(("fb://", "www.")):
+        parts = urlsplit(text if "://" in text else "https://" + text)
+        path = parts.path.rstrip("/").lower()
+        return f"{parts.netloc.lower()}{path}"
+    return text.lstrip("@").lower()
+
+
+def _target_value(action: str, params: Mapping[str, Any]) -> str:
+    """The post URL or username an action operates on ("" for text-only posts)."""
+
+    if action == "follow":
+        return str(params.get("username", ""))
+    if action in {"comment", "reply", "like", "save", "report"}:
+        return str(params.get("url", ""))
+    return ""
+
+
 class DashboardState:
     """Thread-safe state, job queue and API model for the dashboard."""
 
@@ -1367,6 +1575,9 @@ class DashboardState:
         manifest_path: Optional[Union[str, Path]] = None,
         bot_factory: Optional[Callable[[str], Any]] = None,
         action_delay_range: Optional[Sequence[float]] = None,
+        allowed_targets: Optional[Iterable[str]] = None,
+        audit_log: Optional[Union[str, Path]] = None,
+        ai_text_generator: Any = None,
         screen_source: str = "auto",
         adb: str = "adb",
         stream_max_width: int = DEFAULT_STREAM_MAX_WIDTH,
@@ -1389,10 +1600,30 @@ class DashboardState:
         )
         self._daily_limits = dict(DEFAULT_DAILY_LIMITS)
         self._usage: Dict[str, Dict[str, int]] = {}
+        # Test allowlist (None = no restriction) and per-day target dedupe.
+        self._allowed_targets: Optional[set] = (
+            None
+            if allowed_targets is None
+            else {_target_key_for(t) for t in allowed_targets if str(t).strip()}
+        )
+        self._audit_path = Path(audit_log) if audit_log else None
+        # OpenRouter post-text generator (None = feature off, no API key).
+        self._ai_text = ai_text_generator
+        self._audit_lock = threading.Lock()
+        self._done_targets: Dict[str, set] = {}
         self._analytics: Dict[str, Any] = {}
         self._audio_muted: Dict[str, bool] = {}
         self._saved_volumes: Dict[str, int] = {}
         self._audio_lock = threading.Lock()
+        #: Signed-in profile per phone: {"name", "accounts", "checked_at"}.
+        self._accounts: Dict[str, Dict[str, Any]] = {}
+        #: When each phone's Appium session was last restored.
+        self._reconnected_at: Dict[str, float] = {}
+        self._health: Dict[str, Any] = {
+            "at": -DEVICE_HEALTH_TTL, "adb": None, "appium": {}
+        }
+        self._health_lock = threading.Lock()
+        self._health_refreshing = False
         self._max_workers = max(1, int(max_workers))
         if platforms is not None:
             self._platforms = dict(platforms)
@@ -1532,6 +1763,14 @@ class DashboardState:
                         continue
                 self._saved_volumes = saved_volumes
 
+        accounts = data.get("accounts")
+        if isinstance(accounts, Mapping):
+            self._accounts = {
+                str(udid): dict(entry)
+                for udid, entry in accounts.items()
+                if isinstance(entry, Mapping) and entry.get("name")
+            }
+
         max_id = 0
         for raw in data.get("scheduled", []):
             if not isinstance(raw, Mapping):
@@ -1598,6 +1837,7 @@ class DashboardState:
                     "muted": dict(self._audio_muted),
                     "saved_volume": dict(self._saved_volumes),
                 },
+                "accounts": dict(self._accounts),
                 "scheduled": scheduled,
             }
         temporary = self._state_path.with_name(
@@ -1642,6 +1882,97 @@ class DashboardState:
     @staticmethod
     def _today_key() -> str:
         return datetime.now().date().isoformat()
+
+    # Safety gates: allowlist, one action per target per device per day, audit
+    # ------------------------------------------------------------------
+    def _live_driver(self, driver: Any, udid: str) -> Any:
+        """Swap in a fresh driver when the phone's Appium session has died.
+
+        Checked before an action starts, so a dead session (another client
+        took the phone) is reconnected instead of failing every command with a
+        misleading error, and the action still runs only once.
+        """
+
+        ensure = getattr(self.bot, "ensure_session", None)
+        if not callable(ensure):
+            return driver
+        live = ensure(udid)
+        if live is not driver:
+            with self._lock:
+                self._reconnected_at[udid] = time.time()
+        return live
+
+    def _gate(self, platform: str, action: str, udid: str, params: Mapping[str, Any]) -> str:
+        """Raise before an action if it is not allowed; return its target key."""
+
+        key = _target_key_for(_target_value(action, params))
+        if self._allowed_targets is not None and key and key not in self._allowed_targets:
+            raise RuntimeError(
+                f"{action} target {key!r} is not in the test allowlist; nothing was sent"
+            )
+        if key:
+            day = self._today_key()
+            done_key = f"{platform}|{action}|{udid}|{key}"
+            with self._lock:
+                if done_key in self._done_targets.get(day, set()):
+                    raise RuntimeError(
+                        f"{action} on {key!r} was already done today on {udid}; skipped"
+                    )
+        return key
+
+    def _check_allowlist(self, action: str, params: Mapping[str, Any]) -> str:
+        """Allowlist check only (dry runs skip the per-day dedupe)."""
+
+        key = _target_key_for(_target_value(action, params))
+        if self._allowed_targets is not None and key and key not in self._allowed_targets:
+            raise RuntimeError(
+                f"{action} target {key!r} is not in the test allowlist; nothing was sent"
+            )
+        return key
+
+    def _mark_done(self, platform: str, action: str, udid: str, key: str) -> None:
+        if not key:
+            return
+        day = self._today_key()
+        with self._lock:
+            self._done_targets.setdefault(day, set()).add(
+                f"{platform}|{action}|{udid}|{key}"
+            )
+
+    def _audit(
+        self,
+        platform: str,
+        action: str,
+        udid: str,
+        key: str,
+        ok: bool,
+        error: str = "",
+        *,
+        dry_run: bool = False,
+    ) -> None:
+        if self._audit_path is None:
+            return
+        record: Dict[str, Any] = {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "platform": platform,
+            "action": action,
+            "device": udid,
+            "target": key,
+            "ok": ok,
+            "error": error[:300],
+        }
+        if dry_run:
+            record["dry_run"] = True
+        line = json.dumps(record, ensure_ascii=False)
+        with self._audit_lock:
+            try:
+                self._audit_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._audit_path.open("a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+            except OSError:
+                logging.getLogger(LOGGER_NAME).warning(
+                    "Could not write the audit log %s", self._audit_path, exc_info=True
+                )
 
     def _consume_limit(self, platform: str, action: str, udid: str) -> None:
         if action not in self._daily_limits:
@@ -1913,8 +2244,13 @@ class DashboardState:
         platform: Optional[str] = None,
         schedule_at: Optional[float] = None,
         text_mode: str = "same",
+        dry_run: Any = False,
     ) -> Dict[str, Any]:
         """Queue a follow/post/comment job for one platform.
+
+        With ``dry_run=True`` (comment/post only) the text is typed and
+        checked on the phone but never sent; daily limits and the per-day
+        target dedupe are not touched.
 
         Args:
             action: ``follow``, ``post`` or ``comment`` (platform dependent).
@@ -1945,6 +2281,10 @@ class DashboardState:
         random_text = text_mode == "random"
         if random_text and action != "post":
             raise ValueError("text_mode 'random' is only supported for post")
+        if not isinstance(dry_run, bool):
+            raise ValueError("dry_run must be true or false")
+        if dry_run and action not in getattr(adapter, "dry_run_actions", ()):
+            raise ValueError(f"{adapter.label} cannot dry-run {action!r}")
 
         required = adapter.info.required_fields(action)
         if random_text:
@@ -1981,7 +2321,27 @@ class DashboardState:
         }
         if random_text:
             payload["text_mode"] = "random"
+        if dry_run:
+            payload["dry_run"] = True
+            label = f"[Uji] {label}"
         return self._submit("action", payload, label, schedule_at=schedule_at)
+
+    def submit_account_check(self, target: str = "all") -> Dict[str, Any]:
+        """Queue a read-only check of the signed-in profile on each phone."""
+
+        adapter = self._platforms.get(self._default_platform)
+        if adapter is None or not getattr(adapter, "can_read_account", False):
+            raise ValueError("this platform cannot read the signed-in account")
+        if target != "all":
+            known = {spec.udid for spec in self.rack.devices}
+            if target not in known:
+                raise ValueError(f"unknown target device {target!r}")
+        label = f"{adapter.label} · Cek akun · " + (
+            "all devices" if target == "all" else target
+        )
+        return self._submit(
+            "account", {"platform": adapter.info.key, "target": target}, label
+        )
 
     def submit_human(
         self,
@@ -2323,6 +2683,8 @@ class DashboardState:
                 result, message = self._do_campaign(job_id, payload)
             elif job_type == "health":
                 result, message = self._do_health(payload)
+            elif job_type == "account":
+                result, message = self._do_account(payload)
             else:  # pragma: no cover - guarded by _submit callers
                 raise ValueError(f"unknown job type {job_type!r}")
         except _JobCancelled as exc:
@@ -2355,7 +2717,7 @@ class DashboardState:
                 # Nothing came up: report the job as failed instead of
                 # "succeeded" with a 0/N message, so the badge is not misleading.
                 status = "failed"
-        if job_type == "action" and isinstance(result, dict):
+        if job_type in {"action", "account"} and isinstance(result, dict):
             if result.get("failed") and not result.get("ok"):
                 # Every device failed: surface the error (and UI dump path).
                 status = "failed"
@@ -2487,16 +2849,23 @@ class DashboardState:
             raise RuntimeError("No connected devices. Run Connect all first.")
 
         def run_item(driver: Any, udid: str) -> Any:
+            driver = self._live_driver(driver, udid)
+            params_now = self._action_params(action, item)
+            key = ""
             try:
+                key = self._gate(platform_key, action, udid, params_now)
                 self._consume_limit(platform_key, action, udid)
                 try:
-                    value = handler(driver, **self._action_params(action, item))
+                    value = handler(driver, **params_now)
                 finally:
                     self._return_home(adapter, driver, udid)
-            except Exception:
+            except Exception as exc:
                 self._record_analytics(platform_key, action, udid, False)
+                self._audit(platform_key, action, udid, key, False, str(exc))
                 raise
+            self._mark_done(platform_key, action, udid, key)
             self._record_analytics(platform_key, action, udid, True)
+            self._audit(platform_key, action, udid, key, True)
             return value
 
         total = len(items)
@@ -2526,6 +2895,9 @@ class DashboardState:
             for attempt in range(1, attempts + 1):
                 item_ok = item_failed = 0
                 last_error = ""
+                # A send that cannot be confirmed may already be posted; a retry
+                # would post it again, so such an item is never repeated.
+                unconfirmed = False
                 try:
                     if target == "all":
                         tasks = self.bot.run_on_devices(
@@ -2540,6 +2912,11 @@ class DashboardState:
                                 for task in tasks.values()
                                 if not task.ok
                             )[:500]
+                            unconfirmed = any(
+                                isinstance(task.error, UnconfirmedActionError)
+                                for task in tasks.values()
+                                if not task.ok
+                            )
                     else:
                         run_item(self.bot.get_driver(target), target)
                         item_ok = 1
@@ -2547,10 +2924,17 @@ class DashboardState:
                     item_ok = 0
                     item_failed = 1
                     last_error = str(exc)
+                    unconfirmed = isinstance(exc, UnconfirmedActionError)
 
                 # Retry only when the whole item failed; never repeat devices
-                # that already succeeded within the same item.
-                if item_failed == 0 or item_ok > 0 or attempt >= attempts:
+                # that already succeeded within the same item, and never repeat
+                # an action that may already have been performed.
+                if (
+                    item_failed == 0
+                    or item_ok > 0
+                    or unconfirmed
+                    or attempt >= attempts
+                ):
                     break
                 time.sleep(1.0)
 
@@ -2777,6 +3161,7 @@ class DashboardState:
         )
 
         def run(driver: Any, udid: str) -> Any:
+            driver = self._live_driver(driver, udid)
             return human_browse(
                 driver,
                 seconds=seconds,
@@ -2842,9 +3227,13 @@ class DashboardState:
             )
 
         random_text = payload.get("text_mode") == "random"
+        dry_run = bool(payload.get("dry_run"))
 
         def run(driver: Any, udid: str) -> Any:
+            driver = self._live_driver(driver, udid)
             call_params = params
+            if dry_run:
+                return run_dry(driver, udid)
             if random_text:
                 call_params = dict(
                     params, text=self.post_text_generator.generate()
@@ -2854,16 +3243,42 @@ class DashboardState:
                     udid,
                     call_params["text"].replace("\n", " "),
                 )
+            key = ""
             try:
+                key = self._gate(platform_key, action, udid, call_params)
                 self._consume_limit(platform_key, action, udid)
                 try:
                     value = handler(driver, **call_params)
                 finally:
                     self._return_home(adapter, driver, udid)
-            except Exception:
+            except Exception as exc:
                 self._record_analytics(platform_key, action, udid, False)
+                self._audit(platform_key, action, udid, key, False, str(exc))
                 raise
+            self._mark_done(platform_key, action, udid, key)
             self._record_analytics(platform_key, action, udid, True)
+            self._audit(platform_key, action, udid, key, True)
+            if action == "switch":
+                self._remember_switch(udid, value)
+            return _serialize(value)
+
+        def run_dry(driver: Any, udid: str) -> Any:
+            call_params = dict(params)
+            if random_text:
+                call_params["text"] = self.post_text_generator.generate()
+            key = ""
+            try:
+                key = self._check_allowlist(action, call_params)
+                try:
+                    value = handler(driver, dry_run=True, **call_params)
+                finally:
+                    self._return_home(adapter, driver, udid)
+            except Exception as exc:
+                self._audit(
+                    platform_key, action, udid, key, False, str(exc), dry_run=True
+                )
+                raise
+            self._audit(platform_key, action, udid, key, True, dry_run=True)
             return _serialize(value)
 
         if target != "all":
@@ -2875,7 +3290,8 @@ class DashboardState:
                 "failed": 0,
                 "devices": devices,
             }, (
-                f"{adapter.label} {action} on {target}: ok"
+                ("Uji tanpa kirim · " if dry_run else "")
+                + f"{adapter.label} {action} on {target}: ok"
                 f"{_switch_active_note(action, devices)}"
             )
 
@@ -2896,6 +3312,8 @@ class DashboardState:
                     first_error = f"{udid}: {_job_error_note(task.error)}"
         failed = len(devices) - ok
         message = f"{adapter.label} {action}: {ok} ok, {failed} failed"
+        if dry_run:
+            message = f"Uji tanpa kirim · {message}"
         # Which profile became active matters, especially for "next".
         message += _switch_active_note(action, devices)
         if first_error:
@@ -2905,6 +3323,150 @@ class DashboardState:
             "failed": failed,
             "devices": devices,
         }, message
+
+    def _remember_account(self, udid: str, name: str, accounts: Sequence[str] = ()) -> None:
+        if not name:
+            return
+        with self._lock:
+            entry: Dict[str, Any] = {"name": name, "checked_at": time.time()}
+            previous = self._accounts.get(udid, {}).get("accounts") or []
+            entry["accounts"] = list(accounts) or list(previous)
+            self._accounts[udid] = entry
+        self._persist_state()
+
+    def _remember_switch(self, udid: str, value: Any) -> None:
+        name = getattr(value, "to_account", "") or ""
+        if name:
+            self._remember_account(udid, name)
+
+    def _do_account(self, payload: Dict[str, Any]) -> Any:
+        platform_key = payload.get("platform", self._default_platform)
+        adapter = self._platforms.get(platform_key)
+        if adapter is None:
+            raise ValueError(f"unknown platform {platform_key!r}")
+        target = payload.get("target", "all")
+        if target == "all" and not self.bot.device_ids:
+            raise RuntimeError("No connected devices. Run Connect all first.")
+        udids = None if target == "all" else [target]
+        options = self._action_params("switch", {})
+
+        def run(driver: Any, udid: str) -> Any:
+            driver = self._live_driver(driver, udid)
+            try:
+                value = adapter.read_account(driver, **options)
+            finally:
+                self._return_home(adapter, driver, udid)
+            self._remember_account(
+                udid, getattr(value, "account", ""), getattr(value, "accounts", ())
+            )
+            return _serialize(value)
+
+        tasks = self.bot.run_on_devices(run, udids, max_workers=self._max_workers)
+        devices: Dict[str, Any] = {}
+        names: List[str] = []
+        first_error = ""
+        for udid, task in tasks.items():
+            if task.ok:
+                devices[udid] = {"ok": True, "result": task.result}
+                account = (task.result or {}).get("account")
+                if account:
+                    names.append(f"{udid}: {account}")
+            else:
+                devices[udid] = {"ok": False, "error": str(task.error)}
+                if not first_error:
+                    first_error = f"{udid}: {_job_error_note(task.error)}"
+        ok = sum(1 for entry in devices.values() if entry["ok"])
+        failed = len(devices) - ok
+        message = f"Cek akun: {ok} ok, {failed} failed"
+        if names:
+            message += " · " + ", ".join(names)
+        if first_error:
+            message += f" · {first_error}"
+        return {"ok": ok, "failed": failed, "devices": devices}, message
+
+    def job_detail(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """Full job record for the activity panel, plus its failure screenshots."""
+
+        job = self.get_job(job_id)
+        if job is None:
+            return None
+        detail = _serialize(
+            {
+                key: job.get(key)
+                for key in (
+                    "id",
+                    "type",
+                    "label",
+                    "status",
+                    "message",
+                    "progress",
+                    "payload",
+                    "result",
+                    "error",
+                    "created_at",
+                    "started_at",
+                    "finished_at",
+                )
+            }
+        )
+        text = json.dumps(detail, ensure_ascii=False)
+        names: List[str] = []
+        for match in re.finditer(r"[A-Za-z0-9_-]+-\d{8}-\d{6}\.png", text):
+            name = match.group(0)
+            if name not in names and (artifact_dir() / name).is_file():
+                names.append(name)
+        detail["artifacts"] = names
+        return detail
+
+    def _device_health(self) -> Dict[str, Any]:
+        """Last ADB/Appium probe; a stale one is refreshed in the background.
+
+        ``/api/status`` is polled every second or two, so it never waits for
+        ``adb devices`` or a TCP connect: it returns the previous result and a
+        daemon thread refreshes it (at most one at a time).
+        """
+
+        with self._health_lock:
+            health = self._health
+            stale = time.monotonic() - health["at"] >= DEVICE_HEALTH_TTL
+            if stale and not self._health_refreshing and not self._closed:
+                self._health_refreshing = True
+                threading.Thread(
+                    target=self._refresh_health, name="dashboard-health", daemon=True
+                ).start()
+            return health
+
+    def _refresh_health(self) -> Dict[str, Any]:
+        """Probe ``adb devices`` and every Appium port once."""
+
+        try:
+            adb_states: Optional[Dict[str, str]] = None
+            try:
+                ready, skipped = parse_adb_devices(
+                    run_adb(self.screen_streams.adb, timeout=3.0)
+                )
+                adb_states = {serial: "device" for serial in ready}
+                adb_states.update({serial: status for serial, status in skipped})
+            except Exception:
+                logging.getLogger(LOGGER_NAME).debug("adb probe failed", exc_info=True)
+            host = getattr(self.bot, "host", self.rack.host or "127.0.0.1")
+            appium: Dict[int, bool] = {}
+            for spec in list(self.rack.devices):
+                port = int(spec.appium_port)
+                if port in appium:
+                    continue
+                try:
+                    with socket.create_connection((host, port), timeout=0.3):
+                        appium[port] = True
+                except OSError:
+                    appium[port] = False
+            health = {"at": time.monotonic(), "adb": adb_states, "appium": appium}
+            with self._health_lock:
+                self._health = health
+            return health
+        finally:
+            with self._health_lock:
+                self._health_refreshing = False
 
     def _action_label(
         self,
@@ -2980,6 +3542,46 @@ class DashboardState:
         )
         return {"ok": True, "udid": udid, "muted": muted, **result}
 
+    def generate_ai_post_text(self, topic: Any = "", count: Any = 1) -> Dict[str, Any]:
+        """Write one post text with the configured OpenRouter model.
+
+        Raises:
+            RuntimeError: No API key was configured (the feature is off).
+            ValueError: *topic* is not text.
+            AiTextError: OpenRouter refused or failed; the message says why.
+        """
+
+        if self._ai_text is None:
+            raise RuntimeError(
+                f"AI text is off: set {AI_KEY_ENV} or create openrouter.key, "
+                "then restart the dashboard"
+            )
+        if topic is None:
+            topic = ""
+        if not isinstance(topic, str):
+            raise ValueError("topic must be text")
+        try:
+            amount = int(count)
+        except (TypeError, ValueError):
+            raise ValueError("count must be an integer") from None
+        if not 1 <= amount <= 5:
+            raise ValueError("count must be between 1 and 5")
+        many = getattr(self._ai_text, "generate_many", None)
+        if amount > 1 and callable(many):
+            texts = list(many(topic, amount))
+        else:
+            texts = [self._ai_text.generate(topic)]
+        used = getattr(self._ai_text, "last_model", None) or self._ai_text.model
+        logging.getLogger(LOGGER_NAME).info(
+            "AI post text generated with %s (%d version(s))", used, len(texts)
+        )
+        return {
+            "text": texts[0],
+            "texts": texts,
+            "model": used,
+            "fallback": used != self._ai_text.model,
+        }
+
     def generate_post_texts(self, count: Any = 1) -> Dict[str, Any]:
         """Return random everyday-life post texts for the Generate button."""
 
@@ -2999,11 +3601,19 @@ class DashboardState:
     # ------------------------------------------------------------------
     def status(self) -> Dict[str, Any]:
         connections = self.bot.connections
+        health = self._device_health()
+        adb_states = health.get("adb")
+        now = time.time()
         with self._lock:
             muted_states = dict(self._audio_muted)
+            accounts = {udid: dict(entry) for udid, entry in self._accounts.items()}
+            reconnected = dict(self._reconnected_at)
         devices = []
         for spec in self.rack.devices:
             connection = connections.get(spec.udid)
+            restored = reconnected.get(spec.udid)
+            if restored is not None and now - restored > RECONNECT_BADGE_SECONDS:
+                restored = None
             devices.append(
                 {
                     "udid": spec.udid,
@@ -3015,8 +3625,22 @@ class DashboardState:
                     "server_url": connection.server_url if connection else None,
                     "muted": muted_states.get(spec.udid, False),
                     "stream": self.screen_streams.stream_info(spec.udid),
+                    "adb": (
+                        None
+                        if adb_states is None
+                        else adb_states.get(spec.udid, "missing")
+                    ),
+                    "appium": health.get("appium", {}).get(int(spec.appium_port)),
+                    "account": accounts.get(spec.udid),
+                    "reconnected_at": restored,
                 }
             )
+        rack_udids = {spec.udid for spec in self.rack.devices}
+        new_devices = sorted(
+            serial
+            for serial, state in (adb_states or {}).items()
+            if state == "device" and serial not in rack_udids
+        )
 
         with self._lock:
             recent = list(self._jobs.values())[-10:]
@@ -3072,10 +3696,20 @@ class DashboardState:
                 "log_entries": log_total,
             },
             "platforms": [
-                adapter.info.as_dict()
+                dict(
+                    adapter.info.as_dict(),
+                    dry_run=list(getattr(adapter, "dry_run_actions", ())),
+                    account_check=bool(getattr(adapter, "can_read_account", False)),
+                )
                 for adapter in self._platforms.values()
             ],
+            "new_devices": new_devices,
+            "adb_ok": adb_states is not None,
             "default_platform": self._default_platform,
+            "ai_text": {
+                "enabled": self._ai_text is not None,
+                "model": getattr(self._ai_text, "model", None),
+            },
             "tuning": {
                 "fast_mode": bool(getattr(self.bot, "fast_mode", False)),
                 "action_delay_range": (
@@ -3563,6 +4197,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if segments[3] == "thumbnail":
                     self._serve_thumbnail(udid)
                     return
+            if len(segments) == 3 and segments[:2] == ["api", "jobs"]:
+                detail = self.server.state.job_detail(segments[2])
+                if detail is None:
+                    self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                else:
+                    self._send_json(detail)
+                return
+            if len(segments) == 3 and segments[:2] == ["api", "artifacts"]:
+                self._serve_artifact(segments[2])
+                return
             self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
@@ -3597,6 +4241,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             payload = self._read_json()
         except ValueError as exc:
             self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/ai/post-text":
+            self._serve_ai_post_text(payload)
             return
 
         try:
@@ -3659,6 +4307,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         payload.get("schedule_at")
                     ),
                     text_mode=payload.get("text_mode", "same"),
+                    dry_run=payload.get("dry_run", False),
+                )
+            elif parsed.path == "/api/accounts/check":
+                job = self.server.state.submit_account_check(
+                    target=payload.get("target", "all")
                 )
             elif parsed.path == "/api/bulk":
                 job = self.server.state.submit_bulk(
@@ -3806,6 +4459,36 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return
         self._send_bytes(payload, content_type)
+
+    def _serve_artifact(self, name: str) -> None:
+        """Serve one failure dump (screenshot/XML) by its bare file name."""
+
+        if not ARTIFACT_NAME.match(name or ""):
+            self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+            return
+        directory = artifact_dir().resolve()
+        file_path = (directory / name).resolve()
+        if file_path.parent != directory or not file_path.is_file():
+            self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+            return
+        content_type = (
+            "image/png" if file_path.suffix == ".png" else "text/plain; charset=utf-8"
+        )
+        self._send_bytes(file_path.read_bytes(), content_type)
+
+    def _serve_ai_post_text(self, payload: Mapping[str, Any]) -> None:
+        try:
+            result = self.server.state.generate_ai_post_text(
+                payload.get("topic", ""), payload.get("count", 1)
+            )
+        except RuntimeError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+        except AiTextError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.BAD_GATEWAY)
+        else:
+            self._send_json(result, HTTPStatus.OK)
 
     def _serve_screenshot(self, udid: str) -> None:
         try:
@@ -4155,6 +4838,33 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allow-target",
+        action="append",
+        default=None,
+        metavar="URL_OR_USERNAME",
+        help=(
+            "Test allowlist: only these post URLs/usernames may be acted on. "
+            "Repeat the option for several targets. Without it, any target is allowed."
+        ),
+    )
+    parser.add_argument(
+        "--openrouter-model",
+        default=None,
+        metavar="MODEL",
+        help=(
+            "OpenRouter model for the AI post-text button (default: "
+            "$OPENROUTER_MODEL or google/gemma-4-31b-it:free, falling back to "
+            "openrouter/free when rate-limited). The API key is read from "
+            "$OPENROUTER_API_KEY or openrouter.key."
+        ),
+    )
+    parser.add_argument(
+        "--audit-log",
+        default="automation_audit.jsonl",
+        metavar="PATH",
+        help="Append one JSON line per action to this file (default: %(default)s; '' disables).",
+    )
+    parser.add_argument(
         "--screen-source",
         choices=list(ScreenStreamManager.SOURCES),
         default="auto",
@@ -4299,6 +5009,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     bot = make_bot(args.appium_host or rack.host or "127.0.0.1")
+    ai_generator = ai_text_from_env(args.openrouter_model)
+    if ai_generator is None:
+        print(
+            f"Catatan: AI teks nonaktif. Isi {AI_KEY_ENV} atau file "
+            "openrouter.key untuk mengaktifkannya."
+        )
+    else:
+        print(
+            f"AI teks aktif (model {ai_generator.model}, "
+            f"key dari {ai_generator.key_source})."
+        )
     state = DashboardState(
         bot,
         rack,
@@ -4307,6 +5028,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         manifest_path=args.manifest,
         bot_factory=make_bot,
         action_delay_range=action_delay,
+        allowed_targets=args.allow_target,
+        ai_text_generator=ai_generator,
+        audit_log=args.audit_log or None,
         screen_source=args.screen_source,
         adb=args.adb,
         stream_max_width=args.stream_max_width,

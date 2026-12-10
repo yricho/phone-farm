@@ -20,6 +20,8 @@ __all__ = [
     "STATUS_SAVED",
     "STATUS_SWITCHED",
     "STATUS_ALREADY_ACTIVE",
+    "STATUS_DRY_RUN",
+    "AccountResult",
     "SwitchResult",
 ]
 
@@ -34,6 +36,8 @@ STATUS_REPORTED = "reported"
 STATUS_ALREADY_REPORTED = "already_reported"
 STATUS_SWITCHED = "switched"
 STATUS_ALREADY_ACTIVE = "already_active"
+#: Typed and checked but deliberately not sent ("uji tanpa kirim").
+STATUS_DRY_RUN = "dry_run"
 
 
 @dataclass(frozen=True)
@@ -112,3 +116,12 @@ class SwitchResult:
     def switched(self) -> bool:
         """``True`` only when the profile actually changed."""
         return self.status == STATUS_SWITCHED
+
+
+@dataclass(frozen=True)
+class AccountResult:
+    """The profile signed in on a phone (read-only check, nothing changes)."""
+
+    account: str
+    accounts: tuple = ()
+    status: str = "checked"

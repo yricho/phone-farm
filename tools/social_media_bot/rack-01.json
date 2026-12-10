@@ -3,7 +3,7 @@
   "host": "127.0.0.1",
   "devices": [
     {
-      "udid": "RR8M20HWKBA",
+      "udid": "RR8M20FJZVT",
       "appium_port": 4723,
       "device_name": "slot-01"
     }

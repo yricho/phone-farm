@@ -129,138 +129,6 @@ class WebSocket:
     def close(self) -> None:
         self.sock.close()
 
-UI_EXPRESSION = r"""
-(() => {
-  const symbolIds = new Set(
-    [...document.querySelectorAll("symbol")].map((symbol) => symbol.id),
-  );
-  const missingUseTargets = [...document.querySelectorAll("use")]
-    .map((use) => use.getAttribute("href") || "")
-    .filter((href) => href.startsWith("#") && !symbolIds.has(href.slice(1)));
-  const missingCtaIcons = [
-    ...document.querySelectorAll("button.btn:not(.theme-toggle)"),
-  ]
-    .filter((button) => !button.querySelector("svg"))
-    .map((button) => button.id || button.className);
-
-  const readAccordion = () =>
-    [...document.querySelectorAll("#control-accordion .accordion-item")].map(
-      (item) => {
-        const button = item.querySelector(".accordion-toggle");
-        const body = document.getElementById(
-          button.getAttribute("aria-controls"),
-        );
-        return {
-          title: item.querySelector(".accordion-title").textContent.trim(),
-          open: item.classList.contains("is-open"),
-          expanded: button.getAttribute("aria-expanded"),
-          hidden: body.hidden,
-        };
-      },
-    );
-
-  const initialTheme = document.documentElement.dataset.theme;
-  document.getElementById("btn-theme").click();
-  const themeButton = document.getElementById("btn-theme");
-  const toggled = {
-    theme: document.documentElement.dataset.theme,
-    stored: localStorage.getItem("gads.theme"),
-    pressed: themeButton.getAttribute("aria-pressed"),
-    sun: getComputedStyle(document.querySelector(".theme-icon-sun")).display,
-    moon: getComputedStyle(document.querySelector(".theme-icon-moon")).display,
-  };
-
-  const states = { initial: readAccordion() };
-  document.getElementById("accordion-action").click();
-  states.action = readAccordion();
-  document.getElementById("accordion-campaign").click();
-  states.campaign = readAccordion();
-  document.getElementById("accordion-activity").click();
-  states.activity = readAccordion();
-  document.getElementById("accordion-activity").click();
-  states.closed = readAccordion();
-  document.getElementById("accordion-automation").click();
-  states.automation = readAccordion();
-  const maxOpen = Math.max(
-    ...Object.values(states).map(
-      (state) => state.filter((item) => item.open).length,
-    ),
-  );
-
-  const actionSelect = document.getElementById("action-select");
-  actionSelect.value = "report";
-  actionSelect.dispatchEvent(new Event("change"));
-  const reportFields = {
-    option: [...actionSelect.options].some(
-      (option) => option.value === "report",
-    ),
-    reasonVisible: !document.getElementById("field-reason-wrap").hidden,
-    textHidden: document.getElementById("field-text-wrap").hidden,
-    reason: document.getElementById("field-reason").value,
-  };
-
-  document.getElementById("accordion-setup").click();
-  const remove = document.querySelector(".setup-remove");
-  const pause = document.getElementById("log-pause");
-  pause.click();
-  const paused = {
-    value: pause.dataset.paused,
-    label: pause.querySelector("span").textContent,
-    pauseIcon: getComputedStyle(
-      pause.querySelector('[data-icon="pause"]'),
-    ).display,
-    playIcon: getComputedStyle(
-      pause.querySelector('[data-icon="play"]'),
-    ).display,
-  };
-  pause.click();
-
-  const v2View = {
-    view: document.documentElement.dataset.view,
-    overflow: document.documentElement.scrollWidth > innerWidth,
-  };
-  document.getElementById("btn-console").click();
-  const consoleView = {
-    view: document.documentElement.dataset.view,
-    stored: localStorage.getItem("gads.view"),
-    hidden: document.getElementById("console").hidden,
-    tiles: document.querySelectorAll(".console-tile").length,
-    selected: document.getElementById("console-selected").textContent,
-    overflow: document.documentElement.scrollWidth > innerWidth,
-  };
-  const firstCheck = document.querySelector(".console-check");
-  if (firstCheck) firstCheck.click();
-  consoleView.selectedAfter =
-    document.getElementById("console-selected").textContent;
-  document.getElementById("console-clear").click();
-  document.getElementById("console-v2").click();
-  const backView = {
-    view: document.documentElement.dataset.view,
-    hidden: document.getElementById("console").hidden,
-    overflow: document.documentElement.scrollWidth > innerWidth,
-  };
-
-  return {
-    initialTheme,
-    toggled,
-    ctaMissingIcons: missingCtaIcons,
-    missingUseTargets,
-    spriteSymbols: symbolIds.size,
-    ctaCount: document.querySelectorAll("button.btn").length,
-    removeIcon: remove?.querySelector("use")?.getAttribute("href") || null,
-    paused,
-    reportFields,
-    maxOpen,
-    closedOpen: states.closed.filter((item) => item.open).length,
-    horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
-    v2View,
-    console: consoleView,
-    back: backView,
-  };
-})()
-"""
-
-
 @unittest.skipUnless(CHROME, "Chrome/Chromium is not installed")
 class DashboardUiSmokeTests(unittest.TestCase):
     def setUp(self):
@@ -299,6 +167,8 @@ class DashboardUiSmokeTests(unittest.TestCase):
                 str(self.server_port),
             ],
             cwd=ROOT,
+            # Never inherit a real OpenRouter key: the UI must show the "off" state.
+            env={k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"},
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -388,206 +258,144 @@ class DashboardUiSmokeTests(unittest.TestCase):
             call_id,
         )
 
-    def test_failed_job_shows_a_toast(self):
-        """Every failing job surfaces its error message as its own toast."""
-
-        self._submit_failing_job(6)
-        self._submit_failing_job(7)
-
-        deadline = time.time() + 15
-        toasts = []
+    def _wait_for(self, expression, call_id, timeout=10.0):
+        deadline = time.time() + timeout
         while time.time() < deadline:
-            toasts = self._toast_texts(8) or []
-            if len(toasts) >= 2:
-                break
-            time.sleep(0.4)
+            if self._evaluate(expression, call_id):
+                return True
+            call_id += 1000
+            time.sleep(0.3)
+        return False
 
-        self.assertEqual(len(toasts), 2, toasts)
-        for toast in toasts:
-            self.assertIn("No connected devices", toast)
-            self.assertIn("facebook", toast.lower())
-
-        self.assertEqual(
-            self._evaluate(
-                "([...document.querySelectorAll('#toasts .toast')]"
-                ".map(node => node.getAttribute('role')))",
-                9,
-            ),
-            ["alert", "alert"],
+    def test_page_shows_devices_and_action_form(self):
+        result = self._evaluate(
+            "({"
+            "devices: document.querySelectorAll('#grid .tile').length,"
+            "slot: document.querySelector('#grid .tile-name')?.textContent.trim(),"
+            "platforms: document.getElementById('platform').options.length,"
+            "actions: [...document.getElementById('action').options].map(o => o.value)"
+            "})",
+            10,
         )
 
+        self.assertEqual(result["devices"], 1)
+        self.assertIn("slot-01", result["slot"])
+        self.assertGreaterEqual(result["platforms"], 1)
+        self.assertIn("follow", result["actions"])
+        self.assertIn("comment", result["actions"])
+
+    def test_action_fields_follow_the_selected_action(self):
+        self._evaluate("document.getElementById('open-action').click()", 19)
         self._evaluate(
-            "document.querySelector('#toasts .toast .toast-close').click()", 10
-        )
-        time.sleep(0.3)
-        self.assertEqual(self._toast_texts(11), toasts[1:])
-
-        # Reloading must not replay failures that are already in the job list.
-        self.ws.call(12, "Page.reload", {"ignoreCache": True})
-        time.sleep(3.0)
-        self.assertEqual(self._toast_texts(13), [])
-
-        # A job that fails after the reload is toasted again.
-        self._submit_failing_job(14)
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            if self._toast_texts(15):
-                break
-            time.sleep(0.4)
-        self.assertTrue(self._toast_texts(16))
-
-    def test_switch_account_form(self):
-        """Facebook exposes "Switch account" with its own field, single mode only."""
-
-        options = self._evaluate(
-            "([...document.getElementById('action-select').options]"
-            ".map((option) => option.value))",
+            "(() => { const s = document.getElementById('action');"
+            "s.value = 'comment'; s.dispatchEvent(new Event('change')); })()",
             20,
         )
-        self.assertIn("switch", options)
-        self.assertIn("like", options)
-
-        state = self._evaluate(
-            "(() => {"
-            "  const select = document.getElementById('action-select');"
-            "  document.getElementById('mode-single').click();"
-            "  select.value = 'switch';"
-            "  select.dispatchEvent(new Event('change', {bubbles: true}));"
-            "  return {"
-            "    account: !document.getElementById('field-account-wrap').hidden,"
-            "    username: !document.getElementById('field-username-wrap').hidden,"
-            "    url: !document.getElementById('field-url-wrap').hidden,"
-            "    value: document.getElementById('field-account').value,"
-            "  };"
-            "})()",
+        comment = self._evaluate(
+            "[...document.querySelectorAll('#fields [data-field]')]"
+            ".map(n => n.dataset.field)",
             21,
         )
-        self.assertTrue(state["account"])
-        self.assertFalse(state["username"])
-        self.assertFalse(state["url"])
-        self.assertEqual(state["value"], "next")
-
-        bulk = self._evaluate(
-            "(() => {"
-            "  document.getElementById('mode-bulk').click();"
-            "  const values = [...document.getElementById('action-select').options]"
-            "    .map((option) => option.value);"
-            "  document.getElementById('mode-single').click();"
-            "  return values;"
-            "})()",
+        self._evaluate(
+            "(() => { const s = document.getElementById('action');"
+            "s.value = 'follow'; s.dispatchEvent(new Event('change')); })()",
             22,
         )
-        self.assertNotIn("switch", bulk)
-        self.assertIn("like", bulk)
-
-        self.assertIn(
-            "switch",
-            self._evaluate(
-                "([...document.getElementById('action-select').options]"
-                ".map((option) => option.value))",
-                23,
-            ),
+        follow = self._evaluate(
+            "[...document.querySelectorAll('#fields [data-field]')]"
+            ".map(n => n.dataset.field)",
+            23,
         )
 
-    def test_human_activity_quick_button(self):
-        """The fast button queues a human-activity job with the chosen duration."""
+        self.assertEqual(comment, ["url", "text"])
+        self.assertEqual(follow, ["username"])
 
-        self.assertTrue(
-            self._evaluate(
-                "!!document.getElementById('quick-human')", 30
-            )
-        )
-        self.assertEqual(
-            self._evaluate(
-                "([...document.getElementById('human-minutes').options]"
-                ".map((option) => option.value))",
-                31,
-            ),
-            ["5", "10", "15", "30", "60"],
-        )
-        stored = self._evaluate(
-            "(() => {"
-            "  const select = document.getElementById('human-minutes');"
-            "  select.value = '10';"
-            "  select.dispatchEvent(new Event('change', {bubbles: true}));"
-            "  return localStorage.getItem('gads.human.minutes');"
-            "})()",
-            32,
-        )
-        self.assertEqual(stored, "10")
-
+    def test_bulk_mode_shows_item_textarea_with_format_hint(self):
         self._evaluate(
-            "document.getElementById('quick-human').click()", 33
+            "(() => { const s = document.getElementById('action');"
+            "s.value = 'comment'; s.dispatchEvent(new Event('change'));"
+            "const b = document.getElementById('bulk-toggle');"
+            "b.checked = true; b.dispatchEvent(new Event('change')); })()",
+            30,
+        )
+        state = self._evaluate(
+            "({"
+            "bulkVisible: !document.getElementById('bulk-wrap').hidden,"
+            "fieldsHidden: document.getElementById('fields').hidden,"
+            "hint: document.getElementById('bulk-items').placeholder"
+            "})",
+            31,
         )
 
-        deadline = time.time() + 15
-        labels = []
-        while time.time() < deadline:
-            labels = self._evaluate(
-                "([...document.querySelectorAll('#jobs-list .job-label')]"
-                ".map((node) => node.innerText))",
-                34,
-            ) or []
-            if any("Aktivitas manusia 10 menit" in label for label in labels):
-                break
-            time.sleep(0.5)
+        self.assertTrue(state["bulkVisible"])
+        self.assertTrue(state["fieldsHidden"])
+        self.assertIn("link postingan | teks komentar", state["hint"])
 
-        self.assertTrue(
-            any("Aktivitas manusia 10 menit" in label for label in labels),
-            labels,
+    def test_failed_job_appears_in_activity(self):
+        self._submit_failing_job(40)
+
+        shown = self._wait_for(
+            "document.querySelectorAll('#jobs .job').length > 0", 41
         )
 
-    def test_dashboard_ui_smoke(self):
-        result = self._evaluate(UI_EXPRESSION, 3)
-        self.assertIn(result["initialTheme"], {"dark", "light"})
-        self.assertIn(result["toggled"]["theme"], {"dark", "light"})
-        self.assertNotEqual(result["toggled"]["theme"], result["initialTheme"])
-        self.assertEqual(
-            result["toggled"]["stored"], result["toggled"]["theme"]
-        )
-        self.assertEqual(
-            result["toggled"]["pressed"],
-            "true" if result["toggled"]["theme"] == "light" else "false",
-        )
-        self.assertEqual(result["ctaMissingIcons"], [])
-        self.assertEqual(result["missingUseTargets"], [])
-        self.assertGreaterEqual(result["spriteSymbols"], 21)
-        self.assertGreaterEqual(result["ctaCount"], 20)
-        self.assertEqual(result["maxOpen"], 1)
-        self.assertEqual(result["closedOpen"], 0)
-        self.assertEqual(result["removeIcon"], "#icon-x")
-        self.assertEqual(result["paused"]["value"], "true")
-        self.assertEqual(result["paused"]["label"], "Resume")
-        self.assertEqual(result["paused"]["pauseIcon"], "none")
-        self.assertEqual(result["paused"]["playIcon"], "block")
-        self.assertFalse(result["horizontalOverflow"])
-        self.assertTrue(result["reportFields"]["option"])
-        self.assertTrue(result["reportFields"]["reasonVisible"])
-        self.assertTrue(result["reportFields"]["textHidden"])
-        self.assertEqual(result["reportFields"]["reason"], "i_dont_like")
-        self.assertEqual(result["v2View"]["view"], "v2")
-        self.assertFalse(result["v2View"]["overflow"])
-        self.assertEqual(result["console"]["view"], "v3")
-        self.assertEqual(result["console"]["stored"], "v3")
-        self.assertFalse(result["console"]["hidden"])
-        self.assertEqual(result["console"]["tiles"], 1)
-        self.assertEqual(result["console"]["selected"], "0 selected")
-        self.assertEqual(result["console"]["selectedAfter"], "1 selected")
-        self.assertFalse(result["console"]["overflow"])
-        self.assertEqual(result["back"]["view"], "v2")
-        self.assertTrue(result["back"]["hidden"])
-        self.assertFalse(result["back"]["overflow"])
+        self.assertTrue(shown)
 
-        self.ws.call(4, "Page.reload", {"ignoreCache": True})
-        time.sleep(1.5)
-        reloaded = self._evaluate(
-            "({theme: document.documentElement.dataset.theme,"
-            " stored: localStorage.getItem('gads.theme')})",
-            5,
+    def test_human_minutes_offer_the_documented_durations(self):
+        options = self._evaluate(
+            "[...document.getElementById('human-minutes').options]"
+            ".map(o => o.value)",
+            50,
         )
-        self.assertEqual(reloaded["theme"], result["toggled"]["theme"])
-        self.assertEqual(reloaded["stored"], result["toggled"]["theme"])
 
+        self.assertEqual(options, ["5", "10", "15", "30", "60"])
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_dry_run_switch_only_shows_for_comment_and_post(self):
+        def visible_for(action, call_id):
+            self._evaluate(
+                "(() => { const b = document.getElementById('bulk-toggle');"
+                "b.checked = false; b.dispatchEvent(new Event('change'));"
+                "const s = document.getElementById('action');"
+                f"s.value = '{action}'; s.dispatchEvent(new Event('change')); }})()",
+                call_id,
+            )
+            return self._evaluate(
+                "!document.getElementById('dry-run-wrap').hidden", call_id + 1
+            )
+
+        self._evaluate("document.getElementById('open-action').click()", 70)
+
+        self.assertTrue(visible_for("comment", 71))
+        self.assertTrue(visible_for("post", 73))
+        self.assertFalse(visible_for("follow", 75))
+
+    def test_new_ui_parts_are_present(self):
+        result = self._evaluate(
+            "({"
+            "confirm: Boolean(document.getElementById('confirm-modal')),"
+            "live: Boolean(document.getElementById('live-modal')),"
+            "accounts: Boolean(document.getElementById('account-check')),"
+            "liveButton: Boolean(document.querySelector('#grid .tile .live-btn')),"
+            "account: Boolean(document.querySelector('#grid .tile .account'))"
+            "})",
+            80,
+        )
+
+        self.assertTrue(all(result.values()), result)
+
+    def test_post_action_shows_the_ai_text_row(self):
+        self._evaluate("document.getElementById('open-action').click()", 60)
+        self._evaluate(
+            "(() => { const s = document.getElementById('action');"
+            "s.value = 'post'; s.dispatchEvent(new Event('change')); })()",
+            61,
+        )
+        row = self._evaluate(
+            "(() => { const r = document.querySelector('#fields .ai-row');"
+            "return r ? r.innerText : null; })()",
+            62,
+        )
+
+        # Without a key the row explains how to enable AI; with openrouter.key
+        # present in the project it offers the generate button instead.
+        self.assertIsNotNone(row)
+        self.assertTrue("OPENROUTER_API_KEY" in row or "Buat teks dengan AI" in row, row)

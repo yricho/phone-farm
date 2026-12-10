@@ -30,3 +30,11 @@ __pycache__/
 # Windows
 Thumbs.db
 Desktop.ini
+
+# OpenRouter API key for the social media bot dashboard (never commit)
+tools/social_media_bot/openrouter.key
+
+# Social media bot runtime files (logs, pid, audit trail of actions)
+tools/social_media_bot/appium-*.log
+tools/social_media_bot/appium-*.pid
+tools/social_media_bot/automation_audit.jsonl

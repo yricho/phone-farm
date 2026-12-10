@@ -174,5 +174,36 @@ def _logger():
     return logger
 
 
+class HomeCleanupTests(unittest.TestCase):
+    def test_cancelled_session_leaves_the_phone_on_home(self):
+        driver = FakeDriver()
+
+        stats = human_activity.human_browse(
+            driver, seconds=30, should_stop=lambda: True,
+            rng=random.Random(0),
+        )
+
+        self.assertTrue(stats["cancelled"])
+        self.assertIn(human_activity.KEYCODE_HOME, driver.keycodes)
+
+    def test_error_mid_session_still_presses_home(self):
+        driver = FakeDriver()
+        calls = {"n": 0}
+
+        def stop_after_error():
+            calls["n"] += 1
+            if calls["n"] > 2:
+                raise RuntimeError("driver dropped")
+            return False
+
+        with self.assertRaises(RuntimeError):
+            human_activity.human_browse(
+                driver, seconds=30, should_stop=stop_after_error,
+                rng=random.Random(0),
+            )
+
+        self.assertIn(human_activity.KEYCODE_HOME, driver.keycodes)
+
+
 if __name__ == "__main__":
     unittest.main()

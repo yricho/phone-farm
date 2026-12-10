@@ -9,7 +9,10 @@ __all__ = [
     "FacebookAutomationError",
     "PlatformActionNotSupported",
     "PlatformAutomationError",
+    "SessionLostError",
     "SocialMediaBotError",
+    "UnconfirmedActionError",
+    "is_session_lost",
 ]
 
 
@@ -42,6 +45,38 @@ class PlatformAutomationError(SocialMediaBotError):
 
 class FacebookAutomationError(PlatformAutomationError):
     """Raised when a Facebook UI step cannot be completed."""
+
+
+class UnconfirmedActionError(FacebookAutomationError):
+    """The action was probably performed, but it could not be confirmed.
+
+    Raised after a comment was sent but never showed up with the same text.
+    Retrying would post it again, so bulk jobs never retry this error.
+    """
+
+
+class SessionLostError(PlatformAutomationError):
+    """The phone's Appium session ended (e.g. another client took the phone).
+
+    Nothing was done on the phone; reconnecting the device fixes it.
+    """
+
+
+#: Fragments of the errors Appium/Selenium raise for a session that is gone.
+_SESSION_LOST_MARKERS = (
+    "invalid session id",
+    "session is either terminated or not started",
+    "nosuchdrivererror",
+)
+
+
+def is_session_lost(exc: BaseException) -> bool:
+    """True when *exc* says the Appium session no longer exists."""
+
+    if type(exc).__name__ in {"InvalidSessionIdException", "NoSuchDriverException"}:
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in _SESSION_LOST_MARKERS)
 
 
 class PlatformActionNotSupported(SocialMediaBotError):

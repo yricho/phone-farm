@@ -75,6 +75,14 @@ def _sleep_range(
     time.sleep(rng.uniform(low, high))
 
 
+def _read_text(element: Any) -> Optional[str]:
+    try:
+        value = element.get_attribute("text")
+    except Exception:
+        return None
+    return None if value is None else str(value)
+
+
 def human_type(
     element: Any,
     text: str,
@@ -85,11 +93,21 @@ def human_type(
 ) -> int:
     """Type *text* into *element* in human-like word chunks.
 
-    The text is sent as tokens (a word plus its trailing space) so emoji and
-    long words are not split mid-codepoint, with a randomised pause before each
-    token and a longer one after punctuation.
+    Some fields (e.g. Facebook's reel comment box, an AutoCompleteTextView)
+    *replace* their content on every ``send_keys`` call instead of appending.
+    Sending bare word chunks to such a field keeps only the last word. So after
+    the first chunk the field is read back:
 
-    Returns the number of chunks sent (0 for empty text).
+    * replaced -> each step sends the growing prefix (``"Ketawa "``,
+      ``"Ketawa karena "``, ...), which types the same way and ends with the
+      full text;
+    * appended -> chunks are sent as-is;
+    * unreadable -> typing stops with an error rather than guessing.
+
+    A failed step is retried once with the same value (the prefix form is
+    idempotent, so a retry cannot duplicate text) and then the error is raised.
+
+    Returns the number of ``send_keys`` calls made (0 for empty text).
     """
 
     profile = profile or PROFILE
@@ -103,21 +121,59 @@ def human_type(
         element.send_keys(text)
         return 1
 
-    sent = 0
-    for token in tokens:
-        _sleep_range(profile.key_delay, rng)
+    def send(value: str) -> None:
         try:
-            element.send_keys(token)
+            element.send_keys(value)
         except Exception:
-            log.debug(
-                "human_type: send_keys(%r) failed; sending the rest at once",
-                token,
-                exc_info=True,
-            )
-            element.send_keys(text)
-            return sent + 1
-        sent += 1
+            log.debug("human_type: send_keys(%r) failed; retrying once", value, exc_info=True)
+            time.sleep(0.3)
+            element.send_keys(value)
+
+    def pause_after(token: str) -> None:
         stripped = token.rstrip()
         if stripped and stripped[-1] in profile.punctuation:
             _sleep_range(profile.punctuation_pause, rng)
-    return sent
+
+    _sleep_range(profile.key_delay, rng)
+    first = tokens[0]
+    send(first)
+    pause_after(first)
+    calls = 1
+    if len(tokens) == 1:
+        return calls
+
+    # Second chunk is sent as-is to tell the two field behaviours apart:
+    # a replacing field keeps only it, an appending field keeps both.
+    second = tokens[1]
+    _sleep_range(profile.key_delay, rng)
+    send(second)
+    pause_after(second)
+    calls += 1
+    readback = _read_text(element)
+    if readback is None:
+        # Cannot tell whether the field replaces or appends: stop instead of
+        # guessing, so a wrong or duplicated comment is never sent.
+        raise RuntimeError("cannot read back the text field; typing stopped")
+    if readback.rstrip() == second.rstrip():
+        mode = "replace"
+    elif readback.rstrip() == (first + second).rstrip():
+        mode = "append"
+    else:
+        raise RuntimeError(f"unexpected field text {readback!r}; typing stopped")
+
+    typed = first + second
+    if mode == "replace":
+        # Field holds only the last chunk: re-send the full prefix so it is
+        # complete, then continue with growing prefixes.
+        send(typed)
+        calls += 1
+    for token in tokens[2:]:
+        _sleep_range(profile.key_delay, rng)
+        if mode == "replace":
+            typed += token
+            send(typed)
+        else:
+            send(token)
+        calls += 1
+        pause_after(token)
+    return calls

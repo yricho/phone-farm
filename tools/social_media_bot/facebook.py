@@ -18,23 +18,31 @@ import re
 import tempfile
 import time
 import xml.etree.ElementTree as ElementTree
+from xml.sax.saxutils import escape as xml_escape
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
     from . import humanize
-    from .errors import FacebookAutomationError
+    from .errors import (
+        FacebookAutomationError,
+        SessionLostError,
+        UnconfirmedActionError,
+        is_session_lost,
+    )
     from .models import (
         STATUS_ALREADY_ACTIVE,
         STATUS_ALREADY_FOLLOWING,
         STATUS_ALREADY_REPORTED,
         STATUS_COMMENTED,
+        STATUS_DRY_RUN,
         STATUS_FOLLOWED,
         STATUS_POSTED,
         STATUS_REPLIED,
         STATUS_REPORTED,
         STATUS_SWITCHED,
+        AccountResult,
         CommentResult,
         EngagementResult,
         FollowResult,
@@ -43,17 +51,24 @@ try:
     )
 except ImportError:  # pragma: no cover - direct module execution
     import humanize  # type: ignore[no-redef]
-    from errors import FacebookAutomationError
+    from errors import (  # type: ignore[no-redef]
+        FacebookAutomationError,
+        SessionLostError,
+        UnconfirmedActionError,
+        is_session_lost,
+    )
     from models import (
         STATUS_ALREADY_ACTIVE,
         STATUS_ALREADY_FOLLOWING,
         STATUS_ALREADY_REPORTED,
         STATUS_COMMENTED,
+        STATUS_DRY_RUN,
         STATUS_FOLLOWED,
         STATUS_POSTED,
         STATUS_REPLIED,
         STATUS_REPORTED,
         STATUS_SWITCHED,
+        AccountResult,
         CommentResult,
         EngagementResult,
         FollowResult,
@@ -63,6 +78,7 @@ except ImportError:  # pragma: no cover - direct module execution
 
 __all__ = [
     "FACEBOOK_PACKAGE",
+    "AccountResult",
     "CommentResult",
     "FollowResult",
     "PostResult",
@@ -74,7 +90,9 @@ __all__ = [
     "comment_on_post",
     "create_post",
     "follow_user",
+    "artifact_dir",
     "parse_account_rows",
+    "read_account",
     "reply_to_post",
     "report_post",
     "switch_account",
@@ -89,6 +107,12 @@ BY_ANDROID_UIAUTOMATOR = "-android uiautomator"
 BY_XPATH = "xpath"
 
 KEYCODE_ENTER = 66
+KEYCODE_BACK = 4
+#: Facebook's link handler. Opening links straight into it skips the
+#: "Buka dengan" chooser (two Facebook entries) entirely.
+FACEBOOK_LINK_ACTIVITY = ".IntentUriHandler"
+#: Facebook's launcher activity (shows the feed when an account is signed in).
+FACEBOOK_LAUNCH_ACTIVITY = ".LoginActivity"
 #: KEYCODE_WAKEUP turns the screen on without toggling it off again.
 KEYCODE_WAKEUP = 224
 POLL_INTERVAL = 0.5
@@ -103,6 +127,19 @@ CREATE_MENU_WAIT = 5.0
 DEFAULT_DELAY_RANGE = (3.0, 7.0)
 
 Locator = Tuple[str, str]
+
+
+#: Activities that show Facebook's main screen (feed with the header).
+_MAIN_SCREEN_ACTIVITIES = ("FbMainTabActivity", "LoginActivity")
+
+
+def _on_main_screen(driver: Any) -> bool:
+    """True on Facebook's main screen; True as well when it cannot be told."""
+
+    activity = _current_activity(driver)
+    if not activity:
+        return True  # unknown (e.g. fake drivers): rely on the search button
+    return activity.endswith(_MAIN_SCREEN_ACTIVITIES)
 
 
 def follow_user(
@@ -152,6 +189,19 @@ def follow_user(
         _wait_for_foreground(driver, package, timeout, log)
         _pause(low, high, log, "opening Facebook")
 
+        if not _on_main_screen(driver) or _find_displayed(driver, _search_entry_locators()) is None:
+            # The app can resume on a reel left by a like/save/comment job. The
+            # reel player has its own "Cari" button, which opens a different
+            # search, so the main screen is checked, not just the button.
+            log.info("Facebook: not on the feed; returning to the feed")
+            try:
+                _return_to_feed(driver, package, low, high, log)
+            except Exception:
+                log.debug("returning to the feed failed", exc_info=True)
+            if _find_displayed(driver, _search_entry_locators()) is None:
+                _tap_home_tab(driver, log)
+                _pause(low, high, log, "opening the home feed")
+
         search_entry = _wait_for_any(
             driver, _search_entry_locators(), timeout, "Facebook search entry"
         )
@@ -176,9 +226,19 @@ def follow_user(
         )
         _pause(low, high, log, "opening the People tab")
 
-        result = _wait_for_result(driver, username, timeout)
-        result.click()
-        _pause(low, high, log, "opening the profile")
+        try:
+            result = _wait_for_result(driver, username, timeout)
+        except FacebookAutomationError:
+            # Search rows show the display name (e.g. "Wendy Kirana"), not the
+            # username, so the account can be missing from the list even when
+            # it exists. Open the profile URL directly instead.
+            log.info("Facebook: no search row for %r; opening its profile", username)
+            _open_url(driver, f"https://www.facebook.com/{username}", package, log)
+            _wait_for_foreground(driver, package, timeout, log)
+            _pause(low, high, log, "opening the profile")
+        else:
+            result.click()
+            _pause(low, high, log, "opening the profile")
 
         button, already_following = _wait_for_follow_state(driver, username, timeout)
         button_text = _element_text(button)
@@ -195,6 +255,45 @@ def follow_user(
     except Exception as exc:
         raise FacebookAutomationError(
             f"follow_user({username!r}) failed on {package}: {exc}"
+        ) from exc
+
+
+def read_account(
+    driver: Any,
+    *,
+    delay_range: Sequence[float] = DEFAULT_DELAY_RANGE,
+    timeout: float = 20.0,
+    package: str = FACEBOOK_PACKAGE,
+    logger: Optional[logging.Logger] = None,
+) -> AccountResult:
+    """Read which profile is signed in, without switching anything.
+
+    Opens the same switcher sheet as :func:`switch_account`, reads the active
+    profile and the other signed-in profiles, then closes the sheet.
+    """
+
+    if timeout <= 0:
+        raise ValueError("timeout must be > 0")
+    low, high = _validate_delay_range(delay_range)
+    log = logger or logging.getLogger(__name__)
+    log.info("Facebook: checking the signed-in profile")
+    try:
+        driver.activate_app(package)
+        _wait_for_foreground(driver, package, timeout, log)
+        _pause(low, high, log, "opening Facebook")
+        active = _open_account_list(driver, timeout, low, high, log, package=package)
+        rows = _wait_for_account_rows(driver, timeout, log)
+        names = tuple(row["name"] for row in rows)
+        if not active and names:
+            active = names[0]
+        _close_account_sheet(driver, log)
+        log.info("Facebook: active profile is %r (%d signed in)", active, len(names))
+        return AccountResult(active, names)
+    except FacebookAutomationError:
+        raise
+    except Exception as exc:
+        raise FacebookAutomationError(
+            f"read_account failed on {package}: {exc}"
         ) from exc
 
 
@@ -306,8 +405,13 @@ def create_post(
     timeout: float = 20.0,
     package: str = FACEBOOK_PACKAGE,
     logger: Optional[logging.Logger] = None,
+    dry_run: bool = False,
 ) -> PostResult:
     """Open Facebook and publish *post_text* as a new status post.
+
+    With ``dry_run=True`` the flow stops after the text is typed and checked:
+    the field is cleared, the composer is discarded and nothing is published
+    (status ``"dry_run"``).
 
     Steps: activate the app, tap the "What's on your mind?" composer (on builds
     without the feed pill: the header "+" button and then its "Postingan" item),
@@ -352,8 +456,9 @@ def create_post(
     for attempt in range(2):
         state: Dict[str, bool] = {"submitted": False}
         try:
+            extra = {"dry_run": True} if dry_run else {}
             return _publish_post(
-                driver, text, package, timeout, low, high, log, state
+                driver, text, package, timeout, low, high, log, state, **extra
             )
         except FacebookAutomationError as exc:
             last_error = exc
@@ -368,8 +473,18 @@ def create_post(
             _pause(low, high, log, "retrying the post")
         except Exception as exc:  # noqa: BLE001 - wrapped for the operator
             last_error = exc
+            # A stale handle means the screen changed under us; nothing was
+            # published yet, so one more attempt is safe.
+            if _is_stale_element(exc) and not state["submitted"] and attempt == 0:
+                log.warning("Facebook: the post field went stale; retrying once")
+                _pause(low, high, log, "retrying the post")
+                continue
             break
 
+    if isinstance(last_error, UnconfirmedActionError):
+        # Already published (or probably so): keep the type so bulk jobs
+        # never retry it.
+        raise last_error
     artifacts = _capture_failure_artifacts(driver, "post", log)
     context = _session_context(driver)
     details = " ".join(part for part in (context, artifacts) if part)
@@ -384,6 +499,139 @@ def create_post(
     raise FacebookAutomationError(message) from last_error
 
 
+def _is_text_field(element: Any) -> bool:
+    """True for a real text input (not the feed's placeholder button)."""
+
+    try:
+        class_name = (element.get_attribute("class") or "").lower()
+    except Exception:
+        return False
+    return "edittext" in class_name or "autocompletetextview" in class_name
+
+
+def _composer_field_locators() -> List[Locator]:
+    """Only real text inputs; placeholder views are not accepted here."""
+
+    return [
+        (BY_CLASS_NAME, "android.widget.EditText"),
+        (BY_CLASS_NAME, "android.widget.AutoCompleteTextView"),
+        (BY_XPATH, "//*[contains(@class, 'EditText') or contains(@class, 'AutoCompleteTextView')]"),
+    ]
+
+
+def _is_feed_prompt(element: Any) -> bool:
+    """The feed's "Apa yang Anda pikirkan?" control is a button, not the editor."""
+
+    try:
+        class_name = (element.get_attribute("class") or "").lower()
+    except Exception:
+        return False
+    return class_name.endswith(".button") or class_name == "android.widget.button"
+
+
+def _live_post_editor(
+    driver: Any,
+    editor: Any,
+    timeout: float,
+    logger: logging.Logger,
+) -> Any:
+    """Return a live editor for the post, searching again when the handle is bad.
+
+    The handle found earlier can be the feed's prompt button (never typeable) or
+    a handle that went stale when the full-screen composer replaced the feed.
+    A text field is preferred; a placeholder view is accepted as before.
+    """
+
+    stale = False
+    if editor is not None:
+        try:
+            editor.is_displayed()
+        except Exception:
+            stale = True
+    if not stale and editor is not None and not _is_feed_prompt(editor):
+        return editor
+
+    logger.info("Facebook: looking up the post text field again")
+    deadline = time.monotonic() + min(timeout, 8.0)
+    locators = _composer_field_locators() + _composer_editor_locators()
+    while True:
+        for by, value in locators:
+            try:
+                elements = driver.find_elements(by, value)
+            except Exception:
+                continue
+            for candidate in elements:
+                try:
+                    if not candidate.is_displayed() or _is_feed_prompt(candidate):
+                        continue
+                except Exception:
+                    continue
+                return candidate
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(POLL_INTERVAL)
+
+
+def _rebind_typed_field(driver: Any, text: str) -> Any:
+    """Find the text field that already holds the start of *text*.
+
+    Matching on the typed words (not on the placeholder) can never pick the
+    feed's "Apa yang Anda pikirkan?" field, whose content is the placeholder.
+    """
+
+    target = _normalize_typed(text)
+    for by, value in _composer_field_locators():
+        try:
+            candidates = driver.find_elements(by, value)
+        except Exception:
+            continue
+        for candidate in candidates:
+            try:
+                if not candidate.is_displayed():
+                    continue
+                current = _normalize_typed(candidate.get_attribute("text") or "")
+            except Exception:
+                continue
+            if current and target.startswith(current):
+                return candidate
+    return None
+
+
+def _is_stale_element(exc: BaseException) -> bool:
+    return type(exc).__name__ == "StaleElementReferenceException"
+
+
+def _current_activity(driver: Any) -> str:
+    try:
+        return str(getattr(driver, "current_activity", "") or "")
+    except Exception:
+        return ""
+
+
+def _leave_composer_preview(driver: Any, logger: logging.Logger) -> bool:
+    """Step back from a post preview left open by an earlier, unfinished run.
+
+    The preview ("Postingan baru" with the Posting button) has no composer
+    pill and no editor, so without this the composer search ran through every
+    fallback (~1 minute). Back returns to the composer, which is then reused and
+    cleared before typing. Nothing is posted or discarded here.
+    """
+
+    activity = _current_activity(driver).lower()
+    if "composer" not in activity or "preview" not in activity:
+        return False
+    logger.info("Facebook: a post preview is open; going back to the composer")
+    press = getattr(driver, "press_keycode", None)
+    if callable(press):
+        try:
+            press(KEYCODE_BACK)
+        except Exception:
+            logger.debug("Facebook: back key failed", exc_info=True)
+            return False
+        time.sleep(1.0)
+    return True
+
+
 def _publish_post(
     driver: Any,
     text: str,
@@ -393,6 +641,8 @@ def _publish_post(
     high: float,
     logger: logging.Logger,
     state: Dict[str, bool],
+    *,
+    dry_run: bool = False,
 ) -> PostResult:
     """Run one end-to-end publish attempt and return its result."""
 
@@ -401,6 +651,7 @@ def _publish_post(
     driver.activate_app(package)
     _wait_for_foreground(driver, package, timeout, logger)
     _pause(low, high, logger, "opening Facebook")
+    _leave_composer_preview(driver, logger)
 
     editor = _reuse_open_composer(driver, timeout, logger)
     if editor is None:
@@ -411,14 +662,44 @@ def _publish_post(
     # Newer Facebook builds open a separate "Buat postingan baru" screen where
     # the field is not focused yet: tap it first, otherwise send_keys goes to
     # the page instead of the text field.
+    editor = _live_post_editor(driver, editor, timeout, logger)
+    if editor is None:
+        raise FacebookAutomationError(
+            "the post text field did not appear (is the composer open?)"
+            + _visible_label_suffix(driver)
+        )
     try:
         editor.click()
     except Exception:  # noqa: BLE001 - field may already be focused
         logger.debug("Facebook: could not tap the editor; typing into the focus")
     _pause(low, high, logger, "focusing the post editor")
     _clear(editor, logger)
-    humanize.human_type(editor, text, logger=logger)
+    try:
+        # One call: the post text goes in at once. Word-by-word typing made
+        # ~10 round trips and the placeholder-based handle went stale after the
+        # first word, which cost ~25 s per post.
+        editor.send_keys(text)
+    except Exception as exc:  # noqa: BLE001 - only a stale handle is recovered
+        if not _is_stale_element(exc):
+            raise
+        # The handle was found through the placeholder text, which can vanish
+        # before the text lands; re-find the field by what it holds now.
+        rebound = _rebind_typed_field(driver, text) or _find_displayed(
+            driver, _composer_field_locators()
+        )
+        if rebound is None:
+            raise
+        logger.info("Facebook: the post field was re-rendered while typing; continuing")
+        _clear(rebound, logger)
+        rebound.send_keys(text)
+        editor = rebound
     _pause(low, high, logger, "typing the post")
+
+    if dry_run:
+        _check_typed_post(driver, editor, text)
+        logger.info("Facebook: dry run - the post text is ready; not publishing")
+        _discard_post_draft(driver, editor, logger)
+        return PostResult(text, STATUS_DRY_RUN, "")
 
     # Some Facebook builds open a dedicated text screen: the top-right
     # "Selesai"/"Done" button must be tapped to commit the text before the
@@ -456,9 +737,62 @@ def _publish_post(
             "the Post button was found but could not be tapped"
         )
     _pause(low, high, logger, "pressing Post")
+    _verify_text_visible(
+        driver, text, logger, what="post", prefix_chars=POST_MATCH_PREFIX
+    )
 
     logger.info("Facebook: post published")
     return PostResult(text, STATUS_POSTED, _element_text(post_button))
+
+
+def _check_typed_post(driver: Any, editor: Any, text: str) -> None:
+    """Raise unless the post field holds exactly *text* (used by dry runs)."""
+
+    try:
+        typed = editor.get_attribute("text") or ""
+    except Exception:
+        rebound = _rebind_typed_field(driver, text)
+        typed = (rebound.get_attribute("text") or "") if rebound is not None else ""
+    if _normalize_typed(typed) != _normalize_typed(text):
+        raise FacebookAutomationError(
+            f"the post field holds {typed[:80]!r} instead of the text; "
+            "nothing was posted"
+        )
+
+
+#: Buttons of the "leave the post?" dialog that throw the draft away.
+_DISCARD_DRAFT_LABELS = (
+    "Buang postingan",
+    "Buang",
+    "Discard post",
+    "Discard",
+    "Jangan simpan",
+    "Don't save",
+)
+
+
+def _discard_post_draft(driver: Any, editor: Any, logger: logging.Logger) -> None:
+    """Empty the composer and close it without publishing or saving a draft."""
+
+    _clear(editor, logger)
+    _hide_keyboard(driver, logger)
+    press = getattr(driver, "press_keycode", None)
+    for _ in range(2):
+        if callable(press):
+            try:
+                press(KEYCODE_BACK)
+            except Exception:
+                logger.debug("Facebook: back key failed", exc_info=True)
+        time.sleep(0.6)
+        discard = _find_displayed(
+            driver, _exact_label_locators(_DISCARD_DRAFT_LABELS)
+        )
+        if discard is not None:
+            logger.info("Facebook: discarding the test draft")
+            _tap_element(driver, discard, logger)
+            return
+        if "composer" not in _current_activity(driver).lower():
+            return
 
 
 def _open_comment_button(
@@ -510,6 +844,88 @@ def _open_comment_button(
     return editor
 
 
+#: How long to wait for a sent comment/post to show up on screen.
+VERIFY_WAIT_SECONDS = 8.0
+
+#: Characters of a long post compared on screen; the feed shows only a prefix
+#: and cuts the rest behind "Lihat selengkapnya".
+POST_MATCH_PREFIX = 60
+
+
+def _screen_shows_text(driver: Any, text: str, prefix_chars: Optional[int] = None) -> Optional[bool]:
+    """True when a node shows *text* (or its first *prefix_chars*); None if unreadable.
+
+    With no *prefix_chars* the whole normalized text must match exactly.
+    """
+
+    try:
+        source = driver.page_source
+    except Exception:
+        return None
+    if not source:
+        return None
+    try:
+        root = ElementTree.fromstring(
+            source.encode("utf-8") if isinstance(source, str) else source
+        )
+    except ElementTree.ParseError:
+        return None
+    target = _normalize_typed(text)
+    if prefix_chars is not None:
+        target = target[:prefix_chars]
+    for node in root.iter():
+        for attribute in ("text", "content-desc"):
+            value = _normalize_typed(node.get(attribute, ""))
+            if not value:
+                continue
+            if prefix_chars is None:
+                if value == target:
+                    return True
+            elif target and target in value:
+                return True
+    return False
+
+
+def _verify_text_visible(
+    driver: Any,
+    text: str,
+    log: logging.Logger,
+    *,
+    what: str,
+    prefix_chars: Optional[int] = None,
+    timeout: Optional[float] = None,
+) -> None:
+    """Wait until the sent *text* is visible; raise UnconfirmedActionError if not.
+
+    When the screen cannot be read at all, the check is skipped with a warning
+    (the pre-send text check and the composer check still ran).
+    """
+
+    wait = VERIFY_WAIT_SECONDS if timeout is None else timeout
+    deadline = time.monotonic() + wait
+    while True:
+        state = _screen_shows_text(driver, text, prefix_chars)
+        if state:
+            log.info("Facebook: the %s is visible on screen", what)
+            return
+        if state is None:
+            log.warning("Facebook: could not read the screen to verify the %s", what)
+            return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    raise UnconfirmedActionError(
+        f"the {what} was sent but did not appear on screen with the same text; "
+        "check Facebook before retrying" + _visible_label_suffix(driver)
+    )
+
+
+def _verify_comment_posted(driver: Any, text: str, log: logging.Logger, timeout: Optional[float] = None) -> None:
+    """Wait until the sent comment is visible in the comment list."""
+
+    _verify_text_visible(driver, text, log, what="comment", timeout=timeout)
+
+
 def _submit_post_comment(
     driver: Any,
     url: str,
@@ -521,8 +937,12 @@ def _submit_post_comment(
     log: logging.Logger,
     *,
     action: str,
+    dry_run: bool = False,
 ) -> str:
     """Open *url*, type *text* into the comment box, and submit it.
+
+    With *dry_run* the flow stops after the pre-send check, clears the field
+    and returns ``""`` without sending anything.
 
     Shared by :func:`comment_on_post` and :func:`reply_to_post`: on Facebook a
     reply to a post is a comment, and photo/video/group posts use the same
@@ -538,6 +958,7 @@ def _submit_post_comment(
     _pause(low, high, log, "opening the post")
     _dismiss_reel_suggestion(driver, log)
     _pause(low, high, log, "closing the next-reel pill")
+    _dismiss_comment_sort_menu(driver, log)
 
     editor = _find_displayed(driver, _comment_editor_locators())
     if editor is not None:
@@ -579,12 +1000,39 @@ def _submit_post_comment(
             + _visible_label_suffix(driver)
         )
 
+    # Never send into a reply-to-someone-else composer ("Membalas <name>").
+    reply_banner = _find_displayed(
+        driver, _contains_label_locators(_REPLY_TARGET_BANNERS)
+    )
+    if reply_banner is not None:
+        raise FacebookAutomationError(
+            "the composer opened in reply mode (replying to another comment); "
+            "nothing was sent" + _visible_label_suffix(driver)
+        )
+
     editor.click()
     _clear(editor, log)
     humanize.human_type(editor, text, logger=log)
     _pause(low, high, log, f"typing the {action}")
 
-    button_text = _submit_comment(driver, editor, log)
+    # Check the field holds exactly what we meant to send, before sending.
+    try:
+        typed = editor.get_attribute("text") or ""
+    except Exception:
+        typed = ""
+    if _normalize_typed(typed) != _normalize_typed(text):
+        raise FacebookAutomationError(
+            f"the {action} field holds {typed[:80]!r} instead of the text; "
+            "nothing was sent"
+        )
+
+    if dry_run:
+        log.info("Facebook: dry run - the %s text is ready; not sending", action)
+        _clear(editor, log)
+        _hide_keyboard(driver, log)
+        return ""
+
+    button_text = _submit_comment(driver, editor, log, text)
     if not button_text:
         raise FacebookAutomationError(
             "the comment text was typed but not sent "
@@ -592,7 +1040,14 @@ def _submit_post_comment(
             + _visible_label_suffix(driver)
         )
     _pause(low, high, log, f"sending the {action}")
+    _verify_comment_posted(driver, text, log)
     return button_text
+
+
+def _normalize_typed(value: str) -> str:
+    """Collapse whitespace so typed text and field text compare equal."""
+
+    return " ".join((value or "").split())
 
 
 def _focus_comment_editor(
@@ -640,7 +1095,7 @@ def _focus_comment_editor(
                 class_name = (active.get_attribute("class") or "").lower()
             except Exception:
                 class_name = ""
-            if "edittext" in class_name:
+            if "edittext" in class_name or "autocompletetextview" in class_name:
                 return active
     return editor
 
@@ -657,6 +1112,10 @@ def _tap_bottom_comment_bar(
     if _find_displayed(driver, _home_tab_locators()) is not None:
         # A bottom navigation bar is visible; this tap would switch tabs.
         return None
+    if _comment_sort_menu_open(driver):
+        # A blind tap here would pick a sort option; close the menu first.
+        _dismiss_comment_sort_menu(driver, log)
+        return None
     if not _tap_ratio(driver, 0.5, 0.93, log):
         return None
     log.info("Facebook: tapped the bottom comment bar")
@@ -671,6 +1130,49 @@ def _tap_bottom_comment_bar(
     if editor is not None:
         return editor
     return _open_comment_prompt(driver, timeout, low, high, log)
+
+
+#: Options of the comment sort menu ("Paling relevan" / "Terbaru" / ...).
+_COMMENT_SORT_OPTIONS = ("Terbaru", "Semua komentar", "Paling relevan")
+
+
+def _comment_sort_menu_open(driver: Any) -> bool:
+    """True when the comment sort dropdown is covering the comments sheet."""
+
+    found = [
+        label
+        for label in _COMMENT_SORT_OPTIONS
+        if _find_displayed(driver, _exact_label_locators((label,))) is not None
+    ]
+    return len(found) >= 2
+
+
+def _dismiss_comment_sort_menu(driver: Any, log: logging.Logger) -> bool:
+    """Close the comment sort dropdown if it is open. True when it was open.
+
+    The menu is modal: while it is shown the comment composer underneath is not
+    reachable, and any later tap lands on a sort option instead of the post.
+    Back closes it without leaving the reel; "Tutup" is the fallback.
+    """
+
+    if not _comment_sort_menu_open(driver):
+        return False
+    log.info("Facebook: closing the comment sort menu")
+    press = getattr(driver, "press_keycode", None)
+    if callable(press):
+        try:
+            press(KEYCODE_BACK)
+        except Exception:
+            log.debug("Facebook: back key failed", exc_info=True)
+    if _comment_sort_menu_open(driver):
+        close = _find_displayed(
+            driver, _exact_label_locators(("Tutup", "Close"))
+        )
+        if close is not None:
+            _tap_element(driver, close, log)
+    if _comment_sort_menu_open(driver):
+        log.warning("Facebook: the comment sort menu is still open")
+    return True
 
 
 def _dismiss_reel_suggestion(driver: Any, log: logging.Logger) -> bool:
@@ -760,8 +1262,12 @@ def comment_on_post(
     timeout: float = 20.0,
     package: str = FACEBOOK_PACKAGE,
     logger: Optional[logging.Logger] = None,
+    dry_run: bool = False,
 ) -> CommentResult:
     """Open a Facebook post URL and submit *comment_text* as a comment.
+
+    With ``dry_run=True`` the comment is typed and checked, then cleared;
+    nothing is sent (status ``"dry_run"``).
 
     The URL is opened with the UiAutomator2 ``mobile: deepLink`` command (with a
     ``mobile: startActivity`` fallback) so it lands inside the Facebook app
@@ -812,10 +1318,15 @@ def comment_on_post(
             high,
             log,
             action="comment",
+            dry_run=dry_run,
         )
+        if dry_run:
+            return CommentResult(url, text, STATUS_DRY_RUN, "")
         log.info("Facebook: comment sent")
         return CommentResult(url, text, STATUS_COMMENTED, button_text)
     except FacebookAutomationError as exc:
+        if isinstance(exc, UnconfirmedActionError):
+            raise
         artifacts = _capture_failure_artifacts(driver, "comment", log)
         if artifacts:
             raise FacebookAutomationError(f"{exc} ({artifacts})") from exc
@@ -888,6 +1399,8 @@ def reply_to_post(
         log.info("Facebook: reply sent")
         return EngagementResult(url, "reply", STATUS_REPLIED, button_text)
     except FacebookAutomationError as exc:
+        if isinstance(exc, UnconfirmedActionError):
+            raise
         artifacts = _capture_failure_artifacts(driver, "reply", log)
         if artifacts:
             raise FacebookAutomationError(f"{exc} ({artifacts})") from exc
@@ -1494,6 +2007,137 @@ def _wait_for_foreground(
         time.sleep(POLL_INTERVAL)
 
 
+#: FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK for link intents: a
+#: feed already on screen would otherwise ignore the link.
+LINK_INTENT_FLAGS = "0x10008000"
+
+#: How long to wait for an "Open with" sheet after opening a link.
+CHOOSER_WAIT_SECONDS = 1.0
+#: How long the sheet may take to close after the choice was made.
+CHOOSER_CLOSE_SECONDS = 3.0
+
+
+def _dismiss_app_chooser(
+    driver: Any,
+    logger: logging.Logger,
+    timeout: Optional[float] = None,
+) -> bool:
+    """Pick the Facebook entry of an "Buka dengan" (Open with) chooser.
+
+    Android shows this sheet when a link resolves to more than one activity of
+    the same app (on this phone the Facebook app exposes two link handlers, both
+    listed as "Facebook"). Both entries open com.facebook.katana, so the first
+    one is chosen. Returns True when a chooser was open.
+    """
+
+    if timeout is None:
+        timeout = CHOOSER_WAIT_SECONDS
+    deadline = time.monotonic() + timeout
+    title = None
+    while True:
+        title = _find_displayed(driver, _exact_label_locators(("Buka dengan", "Open with")))
+        if title is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    if title is None:
+        return False
+
+    entry = _find_displayed(driver, _exact_label_locators(("Facebook",)))
+    if entry is None:
+        logger.warning("Facebook: app chooser open but no Facebook entry; going back")
+        press = getattr(driver, "press_keycode", None)
+        if callable(press):
+            press(KEYCODE_BACK)
+        raise FacebookAutomationError(
+            "an app chooser opened instead of Facebook; nothing was sent"
+            + _visible_label_suffix(driver)
+        )
+    logger.info("Facebook: app chooser open; choosing Facebook")
+    once = _find_displayed(driver, _exact_label_locators(("Sekali ini saja", "Just once")))
+    if once is not None and not _is_enabled(once):
+        # Nothing is highlighted yet (seen on a second S10): pick the Facebook
+        # entry first; "Sekali ini saja" only becomes enabled after that.
+        _tap_element(driver, entry, logger)
+        time.sleep(0.6)
+        if _find_displayed(driver, _chooser_title_locators()) is None:
+            return True  # this chooser variant opens the app on the first tap
+        once = _find_displayed(driver, _exact_label_locators(("Sekali ini saja", "Just once")))
+    if once is not None and _is_enabled(once):
+        _tap_element(driver, once, logger)
+    else:
+        _tap_element(driver, entry, logger)
+
+    # The sheet animates away; give it a moment before calling it stuck.
+    deadline = time.monotonic() + CHOOSER_CLOSE_SECONDS
+    while _find_displayed(driver, _chooser_title_locators()) is not None:
+        if time.monotonic() >= deadline:
+            raise FacebookAutomationError(
+                "the app chooser stayed open; nothing was sent" + _visible_label_suffix(driver)
+            )
+        time.sleep(0.25)
+    return True
+
+
+def _chooser_title_locators() -> List[Locator]:
+    return _exact_label_locators(("Buka dengan", "Open with"))
+
+
+def _is_enabled(element: Any) -> bool:
+    """False only when the element reports ``enabled=false``."""
+
+    try:
+        value = element.get_attribute("enabled")
+    except Exception:
+        return True
+    return str(value).lower() != "false"
+
+
+def _open_in_facebook_handler(
+    driver: Any,
+    execute: Callable[..., Any],
+    url: str,
+    package: str,
+    logger: logging.Logger,
+) -> str:
+    """Open *url* directly in Facebook's link handler; "" when that failed.
+
+    Two problems seen on a second S10 are avoided here:
+
+    * the generic VIEW intent shows an "Open with" chooser with two identical
+      Facebook entries, and the picked one can land on the feed;
+    * while Facebook already shows its feed, a new link intent is ignored and
+      the feed stays on screen (even after going HOME first).
+
+    Starting the handler explicitly with NEW_TASK|CLEAR_TASK replaces the
+    Facebook screen stack, so the link is always handled; in testing it opened
+    the reel every time, from the feed too. The app is not killed.
+    """
+
+    try:
+        execute(
+            "mobile: startActivity",
+            {
+                # "component" becomes "-n" after the options. "intent" would be
+                # placed first, and `am` stops reading options at the first
+                # bare argument, silently dropping -a/-d/-f (the feed opened).
+                "component": f"{package}/{FACEBOOK_LINK_ACTIVITY}",
+                "action": "android.intent.action.VIEW",
+                "uri": url,
+                "flags": LINK_INTENT_FLAGS,
+                "wait": True,
+            },
+        )
+    except Exception as exc:
+        if is_session_lost(exc):
+            raise SessionLostError(
+                "the Appium session for this phone has ended "
+                "(another client may have taken the phone); reconnect it"
+            ) from exc
+        logger.debug("Facebook link handler failed for %s", url, exc_info=True)
+        return ""
+    return "mobile: startActivity (IntentUriHandler)"
+
+
 def _open_url(
     driver: Any,
     url: str,
@@ -1502,7 +2146,9 @@ def _open_url(
 ) -> None:
     opened_with = ""
     execute = getattr(driver, "execute_script", None)
-    if callable(execute):
+    if callable(execute) and package == FACEBOOK_PACKAGE:
+        opened_with = _open_in_facebook_handler(driver, execute, url, package, logger)
+    if callable(execute) and not opened_with:
         attempts = (
             (
                 "mobile: deepLink",
@@ -1521,7 +2167,13 @@ def _open_url(
         for script, args in attempts:
             try:
                 execute(script, args)
-            except Exception:
+            except Exception as exc:
+                if is_session_lost(exc):
+                    # Not a URL problem: every later command would fail too.
+                    raise SessionLostError(
+                        "the Appium session for this phone has ended "
+                        "(another client may have taken the phone); reconnect it"
+                    ) from exc
                 logger.debug("%s failed for %s", script, url, exc_info=True)
                 continue
             opened_with = script
@@ -1536,6 +2188,9 @@ def _open_url(
                 opened_with = "driver.get"
             except Exception:
                 logger.debug("driver.get failed for %s", url, exc_info=True)
+
+    if opened_with:
+        _dismiss_app_chooser(driver, logger)
 
     if not opened_with:
         raise FacebookAutomationError(
@@ -1699,7 +2354,7 @@ def _is_editor_candidate(element: Any) -> bool:
     except Exception:
         return False
 
-    if "edittext" in class_name:
+    if "edittext" in class_name or "autocompletetextview" in class_name:
         return True
 
     tappable = any(
@@ -1982,7 +2637,40 @@ def _return_to_feed(
     high: float,
     logger: logging.Logger,
 ) -> None:
-    """Bring Facebook back to the home feed with an ``fb://`` deep link."""
+    """Bring Facebook back to the home feed.
+
+    First Facebook's launcher is started with CLEAR_TASK: after a link was
+    opened that way the task holds only that screen (e.g. a reel player), and
+    ``fb://feed`` does not leave it. The ``fb://`` deep links stay as fallback.
+    """
+
+    execute = getattr(driver, "execute_script", None)
+    if callable(execute) and package == FACEBOOK_PACKAGE:
+        try:
+            execute(
+                "mobile: startActivity",
+                {
+                    "action": "android.intent.action.MAIN",
+                    "categories": "android.intent.category.LAUNCHER",
+                    "component": f"{package}/{FACEBOOK_LAUNCH_ACTIVITY}",
+                    "flags": LINK_INTENT_FLAGS,
+                    "wait": True,
+                },
+            )
+        except Exception as exc:
+            if is_session_lost(exc):
+                raise SessionLostError(
+                    "the Appium session for this phone has ended "
+                    "(another client may have taken the phone); reconnect it"
+                ) from exc
+            logger.debug("Facebook launcher restart failed", exc_info=True)
+        else:
+            try:
+                _wait_for_foreground(driver, package, 5.0, logger)
+            except FacebookAutomationError:
+                logger.debug("Facebook did not report the foreground state", exc_info=True)
+            _pause(low, high, logger, "returning to the feed")
+            return
 
     for url in ("fb://feed", "fb://home"):
         try:
@@ -2392,6 +3080,15 @@ def _session_context(driver: Any) -> str:
     return "; ".join(parts)
 
 
+def artifact_dir() -> Path:
+    """Directory of failure dumps (``GADS_UI_DUMP_DIR`` or a temp folder)."""
+
+    configured = os.environ.get("GADS_UI_DUMP_DIR")
+    if configured:
+        return Path(configured)
+    return Path(tempfile.gettempdir()) / "gads-social-media-bot"
+
+
 def _capture_failure_artifacts(
     driver: Any, action: str, logger: logging.Logger
 ) -> str:
@@ -2403,13 +3100,8 @@ def _capture_failure_artifacts(
     ``<tempdir>/gads-social-media-bot``.
     """
 
-    configured = os.environ.get("GADS_UI_DUMP_DIR")
     try:
-        directory = (
-            Path(configured)
-            if configured
-            else Path(tempfile.gettempdir()) / "gads-social-media-bot"
-        )
+        directory = artifact_dir()
         directory.mkdir(parents=True, exist_ok=True)
     except Exception:
         logger.debug("Could not prepare the artifact directory", exc_info=True)
@@ -2539,17 +3231,116 @@ def _matches_button(element: Any, *, strict: bool = True) -> bool:
     return True
 
 
-def _find_button(driver: Any, locators: Sequence[Locator]) -> Any:
-    for strict in (True, False):
-        for by, value in locators:
-            try:
-                elements = driver.find_elements(by, value)
-            except Exception:
-                continue
-            for element in elements:
-                if _matches_button(element, strict=strict):
-                    return element
+_UISELECTOR_RULE = re.compile(
+    r'^new UiSelector\(\)\.(text|description)(StartsWith|Contains)?\("((?:[^"\\]|\\.)*)"\)$'
+)
+_XPATH_RULE = re.compile(
+    r'(contains\()?@(text|content-desc)\s*(?:=|,)\s*("[^"]*"|\'[^\']*\')'
+)
+
+
+def _locator_rules(by: str, value: str) -> Optional[List[Tuple[str, str, str]]]:
+    """Translate a plain label locator into ``(attribute, mode, label)`` rules.
+
+    Returns ``None`` for any locator shape this cannot evaluate exactly, so the
+    caller falls back to asking the phone.
+    """
+
+    if by == BY_ACCESSIBILITY_ID:
+        return [("content-desc", "exact", value)]
+    if by == BY_ANDROID_UIAUTOMATOR:
+        match = _UISELECTOR_RULE.match(value)
+        if not match:
+            return None
+        field, mode, label = match.groups()
+        attribute = "text" if field == "text" else "content-desc"
+        mode = {"StartsWith": "prefix", "Contains": "contains"}.get(mode or "", "exact")
+        return [(attribute, mode, label.replace('\\"', '"'))]
+    if by == BY_XPATH:
+        if not value.startswith("//*[") or not value.endswith("]"):
+            return None
+        rules = []
+        for contains, attribute, literal in _XPATH_RULE.findall(value):
+            rules.append((attribute, "contains" if contains else "exact", literal[1:-1]))
+        # Every clause must have been understood; otherwise ask the phone.
+        clauses = value[4:-1].split(" or ")
+        return rules if rules and len(rules) == len(clauses) else None
     return None
+
+
+def _locally_matching_locators(
+    driver: Any, locators: Sequence[Locator]
+) -> Optional[List[Locator]]:
+    """Return the locators that can match the current screen, from one read.
+
+    Each element query is a round trip to the phone; when the button is not on
+    screen a 24-locator list cost several seconds. The page source is read once
+    and every locator is evaluated locally with its own rule (exact, prefix or
+    contains on text/content-desc). ``None`` means "cannot tell" and the full
+    list must be queried.
+    """
+
+    plans = []
+    for by, value in locators:
+        rules = _locator_rules(by, value)
+        if rules is None:
+            return None
+        plans.append(((by, value), rules))
+    try:
+        source = driver.page_source
+    except Exception:
+        return None
+    if not isinstance(source, str) or not source:
+        return None
+    try:
+        root = ElementTree.fromstring(source.encode("utf-8"))
+    except ElementTree.ParseError:
+        return None
+    nodes = [
+        {"text": node.get("text") or "", "content-desc": node.get("content-desc") or ""}
+        for node in root.iter()
+    ]
+
+    def matches(attribute: str, mode: str, label: str) -> bool:
+        for node in nodes:
+            value = node[attribute]
+            if mode == "exact" and value == label:
+                return True
+            if mode == "prefix" and value.startswith(label):
+                return True
+            if mode == "contains" and label in value:
+                return True
+        return False
+
+    return [
+        locator
+        for locator, rules in plans
+        if any(matches(*rule) for rule in rules)
+    ]
+
+
+def _find_button(driver: Any, locators: Sequence[Locator]) -> Any:
+    candidates = _locally_matching_locators(driver, locators)
+    if candidates is not None:
+        if not candidates:
+            return None
+        locators = candidates
+    # Each locator is queried once: every query is a round trip to the phone,
+    # and running the whole list twice (strict, then lenient) cost ~10 s per
+    # post when the button was not on screen. A strict match still wins over a
+    # lenient one found earlier in the list.
+    lenient: Any = None
+    for by, value in locators:
+        try:
+            elements = driver.find_elements(by, value)
+        except Exception:
+            continue
+        for element in elements:
+            if _matches_button(element, strict=True):
+                return element
+            if lenient is None and _matches_button(element, strict=False):
+                lenient = element
+    return lenient
 
 
 def _wait_for_button(
@@ -2586,25 +3377,92 @@ def _wait_for_post_button(
     )
 
 
-def _comment_sent(driver: Any, editor: Any, logger: logging.Logger) -> bool:
-    """True when the composer closed or its text was cleared after sending."""
+def _editor_has_text(element: Any) -> bool:
+    try:
+        return bool((element.get_attribute("text") or "").strip())
+    except Exception:
+        return False
+
+
+#: How long to wait for Facebook to clear the comment field after a send.
+SEND_SETTLE_SECONDS = 3.0
+
+
+def _is_comment_placeholder(value: str) -> bool:
+    """True for the hint an empty comment field reports as its text."""
+
+    normalized = _normalize_typed(value).lower()
+    return any(normalized.startswith(prompt.lower()) for prompt in _COMMENT_PROMPTS)
+
+
+def _field_holds_comment(element: Any, text: Optional[str]) -> Optional[bool]:
+    """Does *element* still hold the comment? ``None`` when it cannot be read.
+
+    An empty field reports its placeholder ("Tulis komentar...") as text; that
+    counts as empty. With *text* given, only that comment counts as "still
+    there", so an unrelated value never blocks the decision.
+    """
 
     try:
-        time.sleep(0.5)
+        value = _normalize_typed(element.get_attribute("text") or "")
     except Exception:
-        pass
-    try:
-        if not editor.is_displayed():
-            return True
-        text = editor.get_attribute("text") or ""
-        return not text.strip()
-    except Exception:
-        # A stale element means the composer screen went away.
-        logger.debug("Facebook: editor is no longer readable", exc_info=True)
+        return None
+    if not value or _is_comment_placeholder(value):
+        return False
+    if text is None:
         return True
+    wanted = _normalize_typed(text)
+    return value == wanted or wanted.startswith(value) or wanted in value
 
 
-def _submit_comment(driver: Any, editor: Any, logger: logging.Logger) -> str:
+def _comment_cleared_once(driver: Any, editor: Any, text: Optional[str], logger: logging.Logger) -> bool:
+    try:
+        if editor.is_displayed():
+            holds = _field_holds_comment(editor, text)
+            if holds is not None:
+                return not holds
+    except Exception:
+        # Stale element: the composer was re-rendered; judge the live screen.
+        logger.debug("Facebook: editor handle is stale", exc_info=True)
+
+    current = _find_displayed(driver, _comment_editor_locators())
+    if current is None:
+        return True
+    return _field_holds_comment(current, text) is not True
+
+
+def _comment_sent(
+    driver: Any,
+    editor: Any,
+    logger: logging.Logger,
+    text: Optional[str] = None,
+) -> bool:
+    """True once the composer closed or no longer holds the comment.
+
+    Polled for up to :data:`SEND_SETTLE_SECONDS`: a single 0.5 s look was often
+    too early, and the empty field's placeholder ("Tulis komentar...") was read
+    as text, so a successful tap on Kirim was followed by a second tap and an
+    Enter press. On a slow phone that second tap could post the comment twice.
+    """
+
+    deadline = time.monotonic() + SEND_SETTLE_SECONDS
+    while True:
+        try:
+            time.sleep(0.5)
+        except Exception:
+            pass
+        if _comment_cleared_once(driver, editor, text, logger):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+
+
+def _submit_comment(
+    driver: Any,
+    editor: Any,
+    logger: logging.Logger,
+    text: Optional[str] = None,
+) -> str:
     """Send the typed comment and verify that it left the composer.
 
     Returns the method used, or ``""`` when the text is still sitting in the
@@ -2621,20 +3479,20 @@ def _submit_comment(driver: Any, editor: Any, logger: logging.Logger) -> str:
         label = _element_text(button)
         if _tap_element(driver, button, logger):
             logger.info("Facebook: tapped the send button (%s)", label)
-        if _comment_sent(driver, editor, logger):
+        if _comment_sent(driver, editor, logger, text):
             return label
         # The accessibility click can be ignored by Facebook's custom button;
         # a real coordinate tap is the reliable send.
         if _tap_center(driver, button, logger):
             logger.info("Facebook: tapped the send button by coordinates")
-            if _comment_sent(driver, editor, logger):
+            if _comment_sent(driver, editor, logger, text):
                 return label
 
     # On the inline video/photo comment bar the keyboard's enter key sends the
     # comment; the right side of that bar is the reaction/smiley area, so a
     # blind tap there must be avoided.
     driver.press_keycode(KEYCODE_ENTER)
-    if _comment_sent(driver, editor, logger):
+    if _comment_sent(driver, editor, logger, text):
         logger.info("Facebook: comment sent with Enter")
         return "ENTER"
 
@@ -2647,7 +3505,7 @@ def _submit_comment(driver: Any, editor: Any, logger: logging.Logger) -> str:
                 "mobile: performEditorAction failed", exc_info=True
             )
         else:
-            if _comment_sent(driver, editor, logger):
+            if _comment_sent(driver, editor, logger, text):
                 logger.info("Facebook: comment sent with the IME action")
                 return "IME_SEND"
 
@@ -3033,6 +3891,10 @@ def _composer_prompt_locators() -> List[Locator]:
 def _composer_editor_locators() -> List[Locator]:
     locators: List[Locator] = [
         (BY_CLASS_NAME, "android.widget.EditText"),
+        # Facebook 2026 builds render the post field as an AutoCompleteTextView
+        # (mention suggestions). Once it holds text there is no placeholder to
+        # match, so without this an open composer was never reused.
+        (BY_CLASS_NAME, "android.widget.AutoCompleteTextView"),
         (BY_XPATH, "//android.widget.EditText"),
         # Newer composers may expose the field as a view whose text/content-desc
         # is the placeholder, so try those as last-resort fallbacks.
@@ -3172,17 +4034,22 @@ _COMMENT_PROMPTS = (
 )
 
 
+#: Header shown above the composer when it replies to a specific comment.
+_REPLY_TARGET_BANNERS = ("Membalas ", "Replying to ")
+
+
 def _comment_button_locators() -> List[Locator]:
     """Comment/reply actions of a post across feed, photo and video pages."""
 
+    # "Reply"/"Balas" are deliberately absent: with the comments sheet open,
+    # they match the per-comment reply button of *someone else's* comment and
+    # the action would reply to that comment instead of the post.
     return _exact_label_locators(
         (
             "Comment",
             "Comments",
             "Komentari",
             "Komentar",
-            "Reply",
-            "Balas",
             "View comments",
             "Lihat komentar",
             "View all comments",
@@ -3226,13 +4093,17 @@ def _comment_editor_locators() -> List[Locator]:
     return [
         (BY_CLASS_NAME, "android.widget.EditText"),
         (BY_CLASS_NAME, "androidx.appcompat.widget.AppCompatEditText"),
+        # The reel comments sheet ("Tulis komentar...") is an
+        # AutoCompleteTextView (mention suggestions), not an EditText.
+        (BY_CLASS_NAME, "android.widget.AutoCompleteTextView"),
         (BY_XPATH, "//android.widget.EditText"),
         # Facebook 500+ uses AppCompat/custom EditText subclasses whose class
         # name is not exactly android.widget.EditText (e.g. FbEditText).
         (BY_XPATH, "//*[contains(@class, 'EditText')]"),
+        (BY_XPATH, "//*[contains(@class, 'AutoCompleteTextView')]"),
         (
             BY_ANDROID_UIAUTOMATOR,
-            'new UiSelector().classNameMatches(".*EditText.*")',
+            'new UiSelector().classNameMatches(".*(EditText|AutoCompleteTextView).*")',
         ),
     ]
 

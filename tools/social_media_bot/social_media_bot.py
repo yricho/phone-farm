@@ -45,6 +45,7 @@ try:  # Support both package and direct-module execution.
         DeviceConnectionError,
         DeviceNotConnectedError,
         SocialMediaBotError,
+        is_session_lost,
     )
     from .facebook import (
         FACEBOOK_PACKAGE,
@@ -78,6 +79,7 @@ except ImportError:  # pragma: no cover - depends on how the module is loaded
         DeviceConnectionError,
         DeviceNotConnectedError,
         SocialMediaBotError,
+        is_session_lost,
     )
     from facebook import (  # type: ignore[no-redef]
         FACEBOOK_PACKAGE,
@@ -701,6 +703,33 @@ class SocialMediaBot:
                 f"Could not reconnect {udid!r} after {attempts} attempt(s): {last_error}"
             ) from last_error
 
+    def ensure_session(self, udid: str) -> Driver:
+        """Return a working driver for *udid*, reconnecting a dead session.
+
+        Only one Appium session can drive a phone: when another client opens a
+        session on it, this one silently dies and every command fails with
+        "invalid session id". One cheap call checks the session before an
+        action starts; a dead session is replaced, so the action itself runs
+        exactly once on a live session.
+
+        Raises:
+            DeviceNotConnectedError: The device has no stored connection.
+            DeviceConnectionError: The session was dead and could not be
+                recreated.
+        """
+
+        driver = self.get_driver(udid)
+        try:
+            driver.current_activity  # noqa: B018 - one round trip probes the session
+        except Exception as exc:  # noqa: BLE001 - only a dead session is handled
+            if not is_session_lost(exc):
+                return driver
+            self._logger.warning(
+                "Appium session for %s has ended; reconnecting", udid
+            )
+            return self.reconnect_device(udid)
+        return driver
+
     def run_on_devices(
         self,
         action: Callable[[Driver, str], Any],
@@ -875,7 +904,11 @@ class SocialMediaBot:
         """Quit one driver, logging instead of raising on failure."""
         try:
             driver.quit()
-        except Exception:
+        except Exception as exc:
+            if is_session_lost(exc):
+                # Already gone (e.g. another client took the phone): nothing to close.
+                self._logger.debug("Appium session for %s was already closed", udid)
+                return True
             self._logger.exception("Failed to close the Appium session for %s", udid)
             return False
         return True
