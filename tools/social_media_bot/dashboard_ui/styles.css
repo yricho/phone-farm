@@ -306,6 +306,7 @@ label.switch input:focus-visible + .track { box-shadow: 0 0 0 3px var(--accent-s
   background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 11px; font-weight: 600; backdrop-filter: blur(4px);
 }
 .tile-foot { padding: 9px 12px 11px; display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+.tile-foot .udid { flex: 0 0 auto; align-self: flex-start; padding-top: 3px; }
 .udid { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .empty { display: grid; justify-items: center; gap: 8px; padding: 60px 20px; color: var(--muted); text-align: center; }
@@ -432,15 +433,26 @@ label.switch input:focus-visible + .track { box-shadow: 0 0 0 3px var(--accent-s
 @media (hover: none) { .live-btn { opacity: 1; } }
 
 .account {
-  display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 62%;
+  display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1 1 auto; min-width: 0;
   border: 0; background: none; padding: 2px 0; cursor: pointer; color: var(--text); font-weight: 600; font-size: 12.5px;
+  text-align: left;
 }
-.account span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc-main { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.acc-fb { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc-apps { display: flex; flex-wrap: wrap; gap: 4px; max-width: 100%; }
+.app-acc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .account .ico { width: 14px; height: 14px; color: var(--accent); }
 .account.unknown { color: var(--accent); }
-.account:hover:not(:disabled) span { text-decoration: underline; }
+.account:hover:not(:disabled) .acc-fb { text-decoration: underline; }
 .account:disabled { cursor: default; color: var(--muted); }
 .account:disabled .ico { color: var(--muted); }
+/* Active account of another app (e.g. "IG rete30417"), from switch results */
+.app-acc {
+  flex: 0 1 auto; min-width: 0; font-weight: 500; font-size: 11.5px; color: var(--muted);
+  padding: 1px 6px; border-radius: 6px; background: var(--card-2);
+}
+.app-acc b { color: var(--text); font-weight: 700; margin-right: 2px; }
+.acc-name .app-acc { margin-left: 6px; }
 
 /* ------------------------------------------------------- new device banner */
 .notice { margin: 12px 20px 0; display: grid; gap: 8px; }
