@@ -1050,17 +1050,20 @@ class PlatformAdapter:
                     )
                 button = find_displayed(driver, self.like_locators())
                 if button is not None:
+                    if self.liked_by_look(driver, button):
+                        # Same label in both states (Instagram Reels): only
+                        # the icon tells, and a tap would unlike the post
+                        return EngagementResult(
+                            target_url, "like", "already_liked",
+                            element_text(button),
+                        )
                     break
                 if time.monotonic() >= deadline:
                     raise PlatformAutomationError("Like button not found")
                 time.sleep(POLL_INTERVAL)
             button.click()
             if self.verify_actions:
-                self._confirm_state(
-                    driver, self.liked_locators(), timeout,
-                    "the like did not register (the button still shows "
-                    "the post as not liked)",
-                )
+                self._confirm_liked(driver, timeout)
             pause(low, high, log, "liking the post")
             return EngagementResult(
                 target_url, "like", STATUS_LIKED, element_text(button)
@@ -1183,6 +1186,30 @@ class PlatformAdapter:
             )
         except PlatformAutomationError:
             raise PlatformAutomationError(f"{self.label}: {problem}") from None
+
+    def _confirm_liked(self, driver: Any, timeout: float) -> None:
+        """Wait for a "liked" label or, failing that, a liked-looking icon."""
+        deadline = time.monotonic() + min(timeout, self.verify_timeout)
+        while True:
+            if find_displayed(driver, self.liked_locators()) is not None:
+                return
+            button = find_displayed(driver, self.like_locators())
+            if button is not None and self.liked_by_look(driver, button):
+                return
+            if time.monotonic() >= deadline:
+                raise PlatformAutomationError(
+                    f"{self.label}: the like did not register (the button "
+                    "still shows the post as not liked)"
+                )
+            time.sleep(POLL_INTERVAL)
+
+    def liked_by_look(self, driver: Any, button: Any) -> Optional[bool]:
+        """Whether *button* looks pressed when its label cannot tell.
+
+        ``None`` means unknown (the default); platforms whose like button
+        keeps one label in both states override this.
+        """
+        return None
 
     def _confirm_comment(
         self,
