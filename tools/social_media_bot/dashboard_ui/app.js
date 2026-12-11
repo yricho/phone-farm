@@ -633,10 +633,14 @@
       ? "appium tidak ditemukan di PATH. Install: npm install -g appium"
       : "Nyalakan server Appium yang mati (yang sudah jalan dibiarkan)";
     if (document.activeElement !== els.autoDevices) els.autoDevices.checked = Boolean(info.auto_devices);
-    if (document.activeElement !== els.appiumMode && !state.modeBusy) {
-      els.appiumMode.value = info.shared ? "shared" : "per-device";
-    }
-    els.appiumMode.disabled = missing || devices().length === 0 || state.modeBusy;
+    // While a switch is queued/running the rack still reports the old mode:
+    // keep showing the chosen one until the job is done.
+    const pending = info.mode_pending === true || info.mode_pending === false;
+    const shown = pending ? info.mode_pending : info.shared;
+    if (!state.modeBusy) els.appiumMode.value = shown ? "shared" : "per-device";
+    els.appiumMode.disabled = missing || devices().length === 0 || state.modeBusy || pending;
+    els.appiumMode.title = pending ? "Sedang beralih mode Appium…" : "";
+    watchModeJob(status.jobs || []);
     const count = info.servers || 0;
     els.appiumCount.textContent = count ? `· ${count} server · ${devices().length} HP` : "";
   }
@@ -663,14 +667,27 @@
     }
     state.modeBusy = true;
     try {
-      await post("/api/appium/mode", { shared });
+      const job = await post("/api/appium/mode", { shared });
+      state.modeJob = job && job.id;
       toast(shared ? "Beralih ke satu server Appium…" : "Beralih ke satu server per HP…", "info");
     } catch (error) {
+      els.appiumMode.value = shared ? "per-device" : "shared";
       toast(error.message, "bad");
     } finally {
       state.modeBusy = false;
       setTimeout(refreshStatus, 400);
     }
+  }
+
+  // Say how the mode switch ended (a failure would otherwise look like the
+  // select silently jumping back).
+  function watchModeJob(jobs) {
+    if (!state.modeJob) return;
+    const job = jobs.find((entry) => entry.id === state.modeJob);
+    if (!job || job.status === "queued" || job.status === "running") return;
+    state.modeJob = null;
+    if (job.status === "succeeded") toast(job.message || "Mode Appium diganti", "ok");
+    else toast(`Mode Appium gagal diganti: ${job.message || job.status}`, "bad");
   }
 
   async function appium(op, target = "all") {
