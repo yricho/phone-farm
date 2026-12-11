@@ -76,6 +76,7 @@ try:  # Support both package and direct-script execution.
     from .platforms import PlatformAdapter, PlatformInfo, default_platforms
     from .post_generator import MAX_BATCH as MAX_GENERATED_TEXTS
     from .post_generator import PostTextGenerator
+    from .post_variants import PostVariator, keeps_protected
     from .ai_text import API_KEY_ENV as AI_KEY_ENV
     from .ai_text import AiTextError
     from .ai_text import from_env as ai_text_from_env
@@ -92,6 +93,7 @@ except ImportError:  # pragma: no cover - direct script execution
     from platforms import PlatformAdapter, PlatformInfo, default_platforms
     from post_generator import MAX_BATCH as MAX_GENERATED_TEXTS
     from post_generator import PostTextGenerator
+    from post_variants import PostVariator, keeps_protected
     from ai_text import API_KEY_ENV as AI_KEY_ENV
     from ai_text import AiTextError
     from ai_text import from_env as ai_text_from_env
@@ -157,12 +159,15 @@ def _short_error(message: Optional[str], limit: int = CONNECT_ERROR_LIMIT) -> st
 
 
 def _text_source_note(texts: Mapping[str, Tuple[str, str]], ai_note: str) -> str:
-    """``" · teks: 3 AI, 1 cadangan (alasan)"`` for random-text posts."""
+    """``" · teks: 1 asli, 3 AI, 1 cadangan (alasan)"`` for per-phone texts."""
     if not texts:
         return ""
+    original = sum(1 for _text, source in texts.values() if source == "original")
     ai = sum(1 for _text, source in texts.values() if source == "ai")
-    dummy = len(texts) - ai
-    parts = [f"{ai} AI"] if ai else []
+    dummy = len(texts) - ai - original
+    parts = [f"{original} asli"] if original else []
+    if ai:
+        parts.append(f"{ai} AI")
     if dummy:
         parts.append(f"{dummy} cadangan" + (f" ({ai_note})" if ai_note else ""))
     return " · teks: " + ", ".join(parts)
@@ -1001,11 +1006,17 @@ KEYCODES: Dict[str, int] = {
 }
 
 #: ``text_mode`` values accepted by ``submit_action``.
-TEXT_MODES = ("same", "random")
+TEXT_MODES = ("same", "random", "vary")
+#: Modes that give every phone its own text (post only).
+PER_PHONE_TEXT_MODES = ("random", "vary")
 #: Random post texts: seconds the AI may spend on one job before the rest of
 #: the phones get offline texts, and texts asked for per AI request.
 AI_TEXT_BUDGET = 75.0
 AI_TEXT_BATCH = 5
+#: "vary" mode remembers this many versions per text (and this many texts),
+#: so separate single-phone jobs do not post the same version twice.
+RECENT_VARIANTS = 200
+RECENT_VARIANT_BASES = 20
 #: Longest optional topic for random AI texts.
 MAX_TOPIC_LENGTH = 200
 
@@ -1844,6 +1855,9 @@ class DashboardState:
         )
 
         self.post_text_generator = PostTextGenerator()
+        self.post_variator = PostVariator()
+        #: base text -> versions already posted ("vary" mode), newest last.
+        self._recent_variants: Dict[str, Deque[str]] = {}
 
         self._lock = threading.RLock()
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=max_logs)
@@ -2650,7 +2664,9 @@ class DashboardState:
             text_mode: ``"same"`` posts ``params["text"]`` everywhere;
                 ``"random"`` (post only) generates a different everyday-life
                 text for every device when the job runs, so a rack does not
-                publish 20 identical posts.
+                publish 20 identical posts; ``"vary"`` (post only) posts
+                ``params["text"]`` on one phone and a reworded version of it
+                on every other phone.
         """
         platform_key = platform or self._default_platform
         adapter = self._platforms.get(platform_key)
@@ -2669,8 +2685,8 @@ class DashboardState:
                 f"text_mode must be one of {', '.join(TEXT_MODES)}"
             )
         random_text = text_mode == "random"
-        if random_text and action != "post":
-            raise ValueError("text_mode 'random' is only supported for post")
+        if text_mode in PER_PHONE_TEXT_MODES and action != "post":
+            raise ValueError(f"text_mode {text_mode!r} is only supported for post")
         if not isinstance(dry_run, bool):
             raise ValueError("dry_run must be true or false")
         if dry_run and action not in getattr(adapter, "dry_run_actions", ()):
@@ -2706,7 +2722,7 @@ class DashboardState:
 
         clean = {field: params[field].strip() for field in required}
         label = self._action_label(
-            adapter, action, target, clean, random_text=random_text
+            adapter, action, target, clean, text_mode=text_mode
         )
         payload: Dict[str, Any] = {
             "platform": platform_key,
@@ -2714,10 +2730,10 @@ class DashboardState:
             "target": target,
             "params": clean,
         }
-        if random_text:
-            payload["text_mode"] = "random"
-            if topic:
-                payload["topic"] = topic
+        if text_mode in PER_PHONE_TEXT_MODES:
+            payload["text_mode"] = text_mode
+        if topic:
+            payload["topic"] = topic
         if dry_run:
             payload["dry_run"] = True
             label = f"[Uji] {label}"
@@ -3698,19 +3714,35 @@ class DashboardState:
                 f"{adapter.label} does not implement {action!r}"
             )
 
-        random_text = payload.get("text_mode") == "random"
+        text_mode = payload.get("text_mode")
+        random_text = text_mode in PER_PHONE_TEXT_MODES
         dry_run = bool(payload.get("dry_run"))
         texts: Dict[str, Tuple[str, str]] = {}
         ai_note = ""
         if random_text:
             phones = [target] if target != "all" else list(self.bot.device_ids)
-            generated, ai_note = self._random_post_texts(len(phones), payload.get("topic", ""))
+            if text_mode == "vary":
+                # A job for one chosen phone (the UI sends one per phone)
+                # gets a reworded version too, so a selection never repeats.
+                generated, ai_note = self._varied_post_texts(
+                    params["text"], len(phones), keep_original=target == "all"
+                )
+            else:
+                generated, ai_note = self._random_post_texts(
+                    len(phones), payload.get("topic", "")
+                )
             texts = dict(zip(phones, generated))
 
+        def fallback_text() -> Tuple[str, str]:
+            if text_mode == "vary":
+                used = [text for text, _source in texts.values()]
+                return self.post_variator.vary(params["text"], used), "dummy"
+            return self.post_text_generator.generate(), "dummy"
+
         def random_params(udid: str) -> Dict[str, Any]:
-            text, source = texts.get(udid) or (self.post_text_generator.generate(), "dummy")
+            text, source = texts.get(udid) or fallback_text()
             logging.getLogger(LOGGER_NAME).info(
-                "Random post text for %s (%s): %s", udid, source, text.replace("\n", " ")
+                "Per-phone post text for %s (%s): %s", udid, source, text.replace("\n", " ")
             )
             return dict(params, text=text)
 
@@ -3853,7 +3885,83 @@ class DashboardState:
         elif generator is None:
             note = "AI tidak aktif"
         while len(texts) < count:
-            texts.append((self.post_text_generator.generate(), "dummy"))
+            text = self.post_text_generator.generate()
+            for _ in range(20):  # the offline bank rarely repeats; make sure
+                if text not in seen:
+                    break
+                text = self.post_text_generator.generate()
+            seen.add(text)
+            texts.append((text, "dummy"))
+        return texts, note
+
+    def _varied_post_texts(
+        self, base: str, count: int, keep_original: bool = True
+    ) -> Tuple[List[Tuple[str, str]], str]:
+        """*count* different versions of *base*; the first is *base* itself
+        when *keep_original*. Versions handed out recently (by earlier
+        single-phone jobs) are not used again.
+
+        The AI rewords the text in batches; a rewrite that lost a link, a
+        mention, a hashtag or a number is dropped. Phones still without a text
+        get an offline variation (:class:`PostVariator`). Returns
+        ``([(text, "original"|"ai"|"dummy"), ...], why_the_ai_stopped)``.
+        """
+        base = base.strip()
+        if count <= 0:
+            return [], ""
+        with self._lock:
+            recent = set(self._recent_variants.get(base, ()))
+        texts: List[Tuple[str, str]] = []
+        if keep_original and base not in recent:
+            texts.append((base, "original"))
+        seen = {base} | recent
+        note = ""
+        generator = self._ai_text
+        rewrite = getattr(generator, "rewrite_many", None) if generator else None
+        if len(texts) < count and callable(rewrite):
+            deadline = time.monotonic() + AI_TEXT_BUDGET
+            attempts = 0
+            dropped = 0
+            while len(texts) < count and time.monotonic() < deadline:
+                attempts += 1
+                if attempts > count // AI_TEXT_BATCH + 3:
+                    break  # the model keeps repeating itself
+                need = count - len(texts)
+                try:
+                    batch = rewrite(base, min(need, AI_TEXT_BATCH))
+                except Exception as exc:  # noqa: BLE001 - fall back to offline texts
+                    note = _short_error(str(exc))
+                    logging.getLogger(LOGGER_NAME).warning(
+                        "AI rewording failed, using offline variations: %s", note
+                    )
+                    break
+                for text in batch or []:
+                    text = (text or "").strip()
+                    if not text or text in seen or len(texts) >= count:
+                        continue
+                    if not keeps_protected(base, text):
+                        dropped += 1  # a link/number/name went missing
+                        continue
+                    seen.add(text)
+                    texts.append((text, "ai"))
+            if len(texts) < count and not note:
+                note = (
+                    f"{dropped} versi AI mengubah tautan/angka"
+                    if dropped
+                    else "AI tidak menulis cukup versi"
+                )
+        elif len(texts) < count:
+            note = "AI tidak aktif" if generator is None else "AI tidak bisa memparafrase"
+        while len(texts) < count:
+            text = self.post_variator.vary(base, seen)
+            seen.add(text)
+            texts.append((text, "dummy"))
+        with self._lock:
+            used = self._recent_variants.pop(base, deque(maxlen=RECENT_VARIANTS))
+            used.extend(text for text, _source in texts)
+            self._recent_variants[base] = used
+            while len(self._recent_variants) > RECENT_VARIANT_BASES:
+                self._recent_variants.pop(next(iter(self._recent_variants)))
         return texts, note
 
     def _remember_account(self, udid: str, name: str, accounts: Sequence[str] = ()) -> None:
@@ -4500,19 +4608,20 @@ class DashboardState:
         target: str,
         params: Dict[str, str],
         *,
-        random_text: bool = False,
+        text_mode: str = "same",
     ) -> str:
         target_label = "all devices" if target == "all" else target
         prefix = f"{adapter.label} · "
         if action == "follow":
             return f"{prefix}Follow @{params['username']} · {target_label}"
-        if action == "post" and random_text:
+        if action == "post" and text_mode == "random":
             return f"{prefix}Post (teks acak per HP) · {target_label}"
         if action == "post":
             preview = params["text"].replace("\n", " ")
             if len(preview) > 32:
                 preview = preview[:32] + "…"
-            return f'{prefix}Post "{preview}" · {target_label}'
+            how = " (variasi per HP)" if text_mode == "vary" else ""
+            return f'{prefix}Post{how} "{preview}" · {target_label}'
         if action == "comment":
             return f"{prefix}Comment · {target_label}"
         if action in {"like", "save"}:

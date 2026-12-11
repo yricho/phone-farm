@@ -81,6 +81,19 @@ _SYSTEM_PROMPT_MANY = (
     f"penjelasan. Pisahkan setiap versi dengan satu baris berisi {_SEPARATOR} saja."
 )
 
+_SYSTEM_PROMPT_REWRITE = (
+    "Kamu menulis ulang postingan Facebook dalam Bahasa Indonesia. Buat "
+    "beberapa versi yang maknanya sama dengan teks asli, tetapi susunan kata "
+    "dan kalimatnya berbeda satu sama lain. Pertahankan persis semua tautan, "
+    "@mention, tagar, nomor telepon, harga, angka, tanggal, nama orang, nama "
+    "produk, dan nama tempat. Jangan menambah informasi, janji, atau ajakan "
+    "baru. Panjangnya mirip teks asli dan boleh tetap memakai baris baru. "
+    "Jangan pakai tanda kutip, nomor urut, atau penjelasan. Pisahkan setiap "
+    f"versi dengan satu baris berisi {_SEPARATOR} saja."
+)
+#: Longest text :meth:`OpenRouterTextGenerator.rewrite_many` accepts.
+MAX_REWRITE_CHARS = 3000
+
 _TIME_OF_DAY = (
     (4, 10, "pagi"),
     (10, 15, "siang"),
@@ -104,7 +117,7 @@ def _time_of_day(moment: datetime) -> str:
     return "malam"
 
 
-def _clean(text: str) -> str:
+def _clean(text: str, limit: int = MAX_POST_CHARS) -> str:
     """Strip quotes/labels models sometimes add and keep the post short."""
 
     cleaned = text.strip()
@@ -113,25 +126,27 @@ def _clean(text: str) -> str:
     if len(cleaned) >= 2 and cleaned[0] in "\"'“”" and cleaned[-1] in "\"'“”":
         cleaned = cleaned[1:-1].strip()
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
-    if len(cleaned) > MAX_POST_CHARS:
-        cut = cleaned[:MAX_POST_CHARS]
+    if len(cleaned) > limit:
+        cut = cleaned[:limit]
         # End on a sentence when possible instead of mid-word.
         stop = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
-        cleaned = cut[: stop + 1] if stop > MAX_POST_CHARS // 2 else cut.rsplit(" ", 1)[0]
+        cleaned = cut[: stop + 1] if stop > limit // 2 else cut.rsplit(" ", 1)[0]
     return cleaned.strip()
 
 
-def _split_alternatives(raw: str) -> List[str]:
+def _split_alternatives(
+    raw: str, limit: int = MAX_POST_CHARS, blank_lines: bool = True
+) -> List[str]:
     """Split a multi-version answer on ``---`` lines (or blank lines)."""
 
     parts = re.split(r"^\s*-{3,}\s*$", raw, flags=re.M)
-    if len(parts) < 2:
+    if len(parts) < 2 and blank_lines:
         parts = re.split(r"\n\s*\n", raw)
     texts: List[str] = []
     for part in parts:
         # Models sometimes number the versions anyway ("1. ", "Versi 2:").
         part = re.sub(r"^\s*(versi\s*)?\d+[.):]\s*", "", part.strip(), flags=re.I)
-        cleaned = _clean(part)
+        cleaned = _clean(part, limit)
         if cleaned and cleaned not in texts:
             texts.append(cleaned)
     return texts
@@ -194,6 +209,34 @@ class OpenRouterTextGenerator:
         request = f"{self._request_text(topic)} Tulis {amount} versi."
         return self._complete(
             _SYSTEM_PROMPT_MANY, request, lambda raw: _split_alternatives(raw)[:amount]
+        )
+
+    def rewrite_many(self, text: str, count: int = 3) -> List[str]:
+        """Return up to *count* reworded versions of *text* from one request.
+
+        Links, names and numbers are asked to stay unchanged; callers should
+        still check them (see :func:`post_variants.keeps_protected`).
+        """
+
+        original = (text or "").strip()
+        if not original:
+            raise ValueError("text must not be empty")
+        if len(original) > MAX_REWRITE_CHARS:
+            raise AiTextError(
+                f"the text is longer than {MAX_REWRITE_CHARS} characters to reword"
+            )
+        amount = max(1, min(int(count), MAX_ALTERNATIVES))
+        limit = max(MAX_POST_CHARS, len(original) * 2)
+        request = f"Teks asli:\n{original}\n\nTulis {amount} versi."
+        return self._complete(
+            _SYSTEM_PROMPT_REWRITE,
+            request,
+            # Rewrites may keep blank lines, so only "---" separates versions.
+            lambda raw: [
+                version
+                for version in _split_alternatives(raw, limit, blank_lines=False)
+                if version != original
+            ][:amount],
         )
 
     def _complete(self, system: str, request_text: str, parse: Callable[[str], Any]) -> Any:

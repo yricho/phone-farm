@@ -209,6 +209,42 @@ class AlternativesTests(unittest.TestCase):
 
         self.assertEqual(generator.generate_many("x", 3), ["A", "B", "C"])
 
+    def test_rewrites_keep_paragraphs_and_skip_the_original(self):
+        calls = []
+        original = "Promo kopi Rp15.000\n\nCek wa.me/62812"
+        generator = ai_text.OpenRouterTextGenerator(
+            "k",
+            opener=answering(
+                f"Kopi promo Rp15.000\n\nHubungi wa.me/62812\n---\n{original}\n---\nDiskon kopi Rp15.000, wa.me/62812",
+                calls,
+            ),
+        )
+
+        texts = generator.rewrite_many(original, 3)
+
+        self.assertEqual(
+            texts,
+            ["Kopi promo Rp15.000\n\nHubungi wa.me/62812", "Diskon kopi Rp15.000, wa.me/62812"],
+        )
+        payload = json.loads(calls[0].data.decode("utf-8"))
+        self.assertIn(original, payload["messages"][-1]["content"])
+        self.assertIn("tautan", payload["messages"][0]["content"])
+
+    def test_long_texts_are_not_cut_when_reworded(self):
+        long_text = "Kalimat panjang sekali. " * 40
+        generator = ai_text.OpenRouterTextGenerator(
+            "k", opener=answering(long_text.replace("sekali", "banget"))
+        )
+        [text] = generator.rewrite_many(long_text, 1)
+        self.assertGreater(len(text), ai_text.MAX_POST_CHARS)
+
+    def test_rewrite_rejects_empty_and_huge_texts(self):
+        generator = ai_text.OpenRouterTextGenerator("k", opener=answering("x"))
+        with self.assertRaises(ValueError):
+            generator.rewrite_many("  ", 2)
+        with self.assertRaises(ai_text.AiTextError):
+            generator.rewrite_many("a" * (ai_text.MAX_REWRITE_CHARS + 1), 2)
+
 
 class KeyFileTests(unittest.TestCase):
     def setUp(self):
