@@ -147,6 +147,38 @@ class AppiumServerManagerTests(unittest.TestCase):
             manager.start(4723)
 
 
+class WindowsNetstatTests(unittest.TestCase):
+    NETSTAT = "\n".join([
+        "Active Connections",
+        "  Proto  Local Address          Foreign Address        State           PID",
+        "  TCP    127.0.0.1:4723         0.0.0.0:0              LISTENING       5120",
+        "  TCP    127.0.0.1:47230        0.0.0.0:0              LISTENING       9999",
+        "  TCP    127.0.0.1:4723         127.0.0.1:51000        ESTABLISHED     5120",
+        "  TCP    [::]:4724              [::]:0                 ABHOEREN        6200",
+        "  TCP    127.0.0.1:51000        127.0.0.1:4723         ESTABLISHED     7000",
+    ])
+
+    def manager(self):
+        return AppiumServerManager(
+            run=lambda command, **kwargs: SimpleNamespace(stdout=self.NETSTAT),
+            platform="win32",
+        )
+
+    def test_listening_pid_is_found_by_exact_port(self):
+        self.assertEqual(self.manager()._listening_pids(4723), [5120])
+
+    def test_translated_state_word_still_counts_as_listening(self):
+        self.assertEqual(self.manager()._listening_pids(4724), [6200])
+
+    def test_windows_uses_appium_cmd_and_a_detached_process(self):
+        manager = AppiumServerManager(
+            which=lambda name: r"C:\\npm\\appium.cmd" if name == "appium.cmd" else None,
+            platform="win32",
+        )
+        self.assertTrue(manager.executable().endswith("appium.cmd"))
+        self.assertIn("creationflags", manager._detach())
+
+
 class SystemPortTests(unittest.TestCase):
     def test_each_appium_port_gets_its_own_system_port(self):
         self.assertEqual(_with_system_port(None, 4723, None), {"appium:systemPort": 8200})
