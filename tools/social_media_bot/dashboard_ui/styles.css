@@ -431,6 +431,17 @@ label.switch input:focus-visible + .track { box-shadow: 0 0 0 3px var(--accent-s
 .tile:hover .live-btn, .live-btn:focus-visible { opacity: 1; }
 .live-btn:hover { background: rgba(0, 0, 0, 0.8); }
 @media (hover: none) { .live-btn { opacity: 1; } }
+/* Mute toggle under the fullscreen button; always visible while muted */
+.mute-btn {
+  position: absolute; right: 8px; top: 44px; width: 30px; height: 30px; border-radius: 9px; border: 0;
+  display: grid; place-items: center; cursor: pointer; color: #fff; background: rgba(0, 0, 0, 0.55);
+  opacity: 0; transition: opacity 0.15s, background 0.15s; backdrop-filter: blur(4px);
+}
+.mute-btn .ico { width: 16px; height: 16px; }
+.tile:hover .mute-btn, .mute-btn:focus-visible, .mute-btn.on { opacity: 1; }
+.mute-btn:hover { background: rgba(0, 0, 0, 0.8); }
+.mute-btn.on { background: color-mix(in srgb, var(--bad) 80%, #000); }
+@media (hover: none) { .mute-btn { opacity: 1; } }
 
 .account {
   display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1 1 auto; min-width: 0;

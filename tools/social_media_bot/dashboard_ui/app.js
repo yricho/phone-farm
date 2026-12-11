@@ -104,6 +104,7 @@
     appiumRestart: $("appium-restart"),
     autoDevices: $("auto-devices"),
     liveAppium: $("live-appium"),
+    muteAll: $("mute-all"),
     appsButton: $("apps-button"),
     appsMenu: $("apps-menu"),
     appsTarget: $("apps-target"),
@@ -366,8 +367,15 @@
       event.stopPropagation();
       openLive(device.udid);
     });
+    const mute = el("button", "mute-btn");
+    mute.type = "button";
+    mute.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const current = deviceByUdid(device.udid);
+      setMuted([device.udid], !(current && current.muted));
+    });
     const fps = el("span", "fps-pill");
-    shot.append(img, off, flags, live, fps);
+    shot.append(img, off, flags, live, mute, fps);
 
     const foot = el("div", "tile-foot");
     const account = el("button", "account");
@@ -484,6 +492,7 @@
     offText.textContent = device.adb === "missing" ? "Offline · HP tidak terlihat di USB" : "Offline";
     renderFlags(tile.querySelector(".flags"), device, online);
     tile.querySelector(".live-btn").hidden = !online;
+    renderMuteButton(tile.querySelector(".mute-btn"), device, online);
     renderAccount(tile.querySelector(".account"), device, online);
     const fps = device.stream && device.stream.fps;
     const pill = tile.querySelector(".fps-pill");
@@ -534,6 +543,7 @@
     els.selectedCount.textContent = `${state.selected.size} dipilih`;
     renderGrid();
     renderTargetNote();
+    if (state.status) renderMuteAll();
   }
 
   function refreshThumbnails() {
@@ -661,6 +671,58 @@
     }
   }
 
+  // ------------------------------------------------------------------ audio
+
+  function renderMuteButton(node, device, online) {
+    node.hidden = !online;
+    const muted = Boolean(device.muted);
+    node.classList.toggle("on", muted);
+    node.replaceChildren(icon(muted ? "volume-x" : "volume"));
+    node.title = muted ? "Suara HP ini di-mute · klik untuk bunyikan" : "Mute suara HP ini";
+    node.setAttribute("aria-label", node.title);
+    node.setAttribute("aria-pressed", String(muted));
+  }
+
+  // Mute when any phone in the target still has sound, else unmute them all.
+  function renderMuteAll() {
+    const { target } = appTarget();
+    const phones = target === "all" ? onlineDevices() : target.map(deviceByUdid).filter(Boolean);
+    const muteNext = phones.some((d) => !d.muted);
+    els.muteAll.disabled = phones.length === 0 || state.muting;
+    els.muteAll.dataset.mute = String(muteNext);
+    els.muteAll.replaceChildren(
+      icon(muteNext ? "volume-x" : "volume"),
+      el("span", null, muteNext ? "Mute semua" : "Bunyikan semua"),
+    );
+    const where = target === "all" ? `semua HP online (${phones.length})` : `${phones.length} HP dipilih`;
+    els.muteAll.title = `${muteNext ? "Mute" : "Bunyikan"} suara media di ${where}`;
+  }
+
+  async function setMuted(target, muted) {
+    state.muting = true;
+    renderMuteAll();
+    try {
+      const result = await post("/api/audio", { muted, target });
+      const verb = muted ? "di-mute" : "dibunyikan";
+      if (result.failed) {
+        const first = Object.entries(result.devices).find(([, d]) => !d.ok);
+        toast(`${result.ok} HP ${verb}, ${result.failed} gagal${first ? ` · ${first[0]}: ${first[1].error}` : ""}`, "bad");
+      } else {
+        toast(`${result.ok} HP ${verb}`, "ok");
+      }
+    } catch (error) {
+      toast(error.message, "bad");
+    } finally {
+      state.muting = false;
+      await refreshStatus();
+    }
+  }
+
+  function muteAll() {
+    const { target } = appTarget();
+    setMuted(target, els.muteAll.dataset.mute !== "false");
+  }
+
   // --------------------------------------------------------------- apps menu
 
   // Selected tiles if any, else every connected phone.
@@ -748,6 +810,7 @@
       renderJobs(status.jobs || []);
       renderNewDevices(status);
       renderAppiumTools(status);
+      renderMuteAll();
       renderAccountList();
       els.connectAll.disabled = devices().length > 0 && devices().every((d) => d.connected);
     } catch (error) {
@@ -1724,6 +1787,7 @@
   els.appiumStart.addEventListener("click", () => appium("start"));
   els.appiumRestart.addEventListener("click", () => restartAppium("all"));
   els.autoDevices.addEventListener("change", toggleAutoDevices);
+  els.muteAll.addEventListener("click", muteAll);
   els.appsButton.addEventListener("click", toggleAppsMenu);
   els.appsMenu.addEventListener("click", (event) => event.stopPropagation());
   document.addEventListener("click", () => { if (!els.appsMenu.hidden) closeAppsMenu(); });

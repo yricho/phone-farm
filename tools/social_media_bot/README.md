@@ -1156,6 +1156,39 @@ Baris **Stream** di panel menampilkan sumber frame dan fps.
 - **Layar penuh**: tombol di pojok tile (atau klik dua kali) membuka live view.
 - **Tema**: tombol di sidebar (otomatis / terang / gelap).
 
+### Pengaturan HP yang menghalangi bot (dimatikan saat connect)
+
+Setiap kali HP disambungkan (Connect, deteksi otomatis, atau setelah restart
+Appium), dashboard memeriksa pengaturan berikut lewat `adb` dan mematikannya:
+
+| Pengaturan | Kunci | Masalahnya |
+| --- | --- | --- |
+| Samsung **Perlindungan dari sentuhan tidak sengaja** | `system screen_off_pocket` → `0` | Saat sensor jarak tertutup (HP ditumpuk di rak, tempat gelap), layar memblokir semua sentuhan. Posting berhenti di "Apa yang Anda pikirkan?". |
+
+HP yang tidak punya pengaturan ini (bukan Samsung) dilewati. Pesan job
+connect menyebutkan apa yang dimatikan, misalnya
+`1/1 device(s) connected · dimatikan: Perlindungan dari sentuhan tidak sengaja`.
+Kalau layar kunci itu sedang tampil, usap gembok sekali atau matikan lalu
+nyalakan layar. Setelah itu layar tersebut tidak muncul lagi.
+
+### Mute / mute semua
+
+- **Per HP:** tombol speaker di tile (di bawah tombol layar penuh). Saat HP
+  di-mute, tombol ini selalu tampil dengan warna merah.
+- **Mute semua:** tombol di header. Kalau masih ada HP yang bersuara, semua
+  di-mute; kalau semua sudah mute, tombol menjadi **Bunyikan semua**. Target
+  mengikuti HP yang dipilih di grid, atau semua HP online kalau tidak ada yang
+  dipilih. Prosesnya berjalan paralel dan langsung, tanpa antre di belakang
+  job lain.
+- **Cara kerja:** volume **media** (stream musik/video) di-set ke 0 lewat
+  `adb`. Saat dibunyikan, setiap HP kembali ke volume sebelumnya; kalau HP
+  sudah 0 sejak awal, dipakai nilai tengah. HP yang tidak terlihat di `adb`
+  memakai tombol mute Android lewat Appium. Status mute disimpan di file
+  state.
+
+API: `POST /api/audio {"muted": true|false, "target": "all"|udid|[udid,…]}`
+(semua sekaligus) dan `POST /api/devices/<udid>/audio {"muted": …}` (satu HP).
+
 ### Buka & tutup aplikasi (menu **Aplikasi** di header)
 
 Target menu ini adalah HP yang dipilih di grid. Kalau tidak ada yang dipilih,

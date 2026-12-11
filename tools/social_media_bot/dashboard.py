@@ -310,6 +310,38 @@ def _write_media_volume(adb: str, udid: str, level: int) -> bool:
     return False
 
 
+#: Phone settings that get in the way of automation, fixed on every connect:
+#: (namespace, key, wanted value, what the operator sees in Settings).
+#: Samsung "Perlindungan dari sentuhan tidak sengaja" (screen_off_pocket)
+#: blocks every touch while the proximity sensor is covered (phones stacked
+#: in a rack), so posts stop at "Apa yang Anda pikirkan?".
+FARM_PHONE_SETTINGS: Tuple[Tuple[str, str, str, str], ...] = (
+    ("system", "screen_off_pocket", "0", "Perlindungan dari sentuhan tidak sengaja"),
+)
+
+
+def prepare_phone(adb: str, udid: str) -> Dict[str, List[str]]:
+    """Switch off :data:`FARM_PHONE_SETTINGS` on one adb-attached phone.
+
+    A setting the phone does not have (``null``, e.g. not a Samsung) is left
+    alone instead of being created. Returns the labels changed / skipped.
+    """
+
+    changed: List[str] = []
+    skipped: List[str] = []
+    for namespace, key, wanted, label in FARM_PHONE_SETTINGS:
+        current = _adb_shell(adb, udid, ["settings", "get", namespace, key])
+        value = (current or "").strip()
+        if current is None or value in {"", "null"}:
+            skipped.append(label)
+            continue
+        if value == wanted:
+            continue
+        if _adb_shell(adb, udid, ["settings", "put", namespace, key, wanted]) is not None:
+            changed.append(label)
+    return {"changed": changed, "skipped": skipped}
+
+
 def set_media_muted(
     driver: Any,
     *,
@@ -430,7 +462,7 @@ def close_all_apps(
         "-a android.intent.action.MAIN -c android.intent.category.HOME; "
         "echo ==RECENT; dumpsys activity recents | grep -o 'realActivity=[^ }]*'"
     )
-    output = _adb_shell(run, adb, udid, probe, timeout)
+    output = _adb_run_shell(run, adb, udid, probe, timeout)
     sections: Dict[str, List[str]] = {}
     current = ""
     for raw in output.splitlines():
@@ -469,12 +501,13 @@ def close_all_apps(
 
     for start in range(0, len(targets), FORCE_STOP_CHUNK):
         chunk = targets[start:start + FORCE_STOP_CHUNK]
-        _adb_shell(run, adb, udid, "; ".join(f"am force-stop {p}" for p in chunk), timeout)
-    _adb_shell(run, adb, udid, f"input keyevent {KEYCODE_HOME}", timeout)
+        _adb_run_shell(run, adb, udid, "; ".join(f"am force-stop {p}" for p in chunk), timeout)
+    _adb_run_shell(run, adb, udid, f"input keyevent {KEYCODE_HOME}", timeout)
     return {"closed": targets, "kept": protected, "method": "adb"}
 
 
-def _adb_shell(run: Callable[..., Any], adb: str, udid: str, script: str, timeout: float) -> str:
+def _adb_run_shell(run: Callable[..., Any], adb: str, udid: str, script: str, timeout: float) -> str:
+    """Run one ``adb shell`` script; raise with adb's message on failure."""
     try:
         result = run(
             [adb, "-s", udid, "shell", script],
@@ -3098,6 +3131,12 @@ class DashboardState:
                 for udid in failed
             )
         result: Dict[str, Any] = {"connected": list(connected), "failed": failed}
+        prepared = self._prepare_phones(list(connected))
+        if prepared:
+            result["prepared"] = prepared
+            message += " · dimatikan: " + ", ".join(
+                sorted({label for labels in prepared.values() for label in labels})
+            )
         if reasons:
             result["errors"] = {
                 udid: reasons[udid] for udid in failed if udid in reasons
@@ -3954,12 +3993,42 @@ class DashboardState:
             name=f"{self.rack.name}-subset", devices=list(specs), host=self.rack.host
         )
         try:
-            return list(self.bot.connect_devices(subset, continue_on_error=True))
+            connected = list(self.bot.connect_devices(subset, continue_on_error=True))
         except Exception:
             logging.getLogger(LOGGER_NAME).warning(
                 "Reconnect after Appium change failed", exc_info=True
             )
             return []
+        self._prepare_phones(connected)
+        return connected
+
+    def _prepare_phones(self, udids: Sequence[str]) -> Dict[str, List[str]]:
+        """Fix settings that block automation; ``{udid: changed labels}``."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        adb_states = self._health.get("adb") or {}
+        # Only phones adb can reach from here (remote GADS phones are skipped)
+        local = [u for u in udids if adb_states.get(u, "device") == "device"]
+        if not local:
+            return {}
+
+        def one(udid: str) -> Tuple[str, List[str]]:
+            try:
+                return udid, prepare_phone(self.screen_streams.adb, udid)["changed"]
+            except Exception:  # never fail a connect on housekeeping
+                logging.getLogger(LOGGER_NAME).debug(
+                    "Preparing %s failed", udid, exc_info=True
+                )
+                return udid, []
+
+        with ThreadPoolExecutor(max_workers=min(8, len(local))) as pool:
+            done = dict(pool.map(one, local))
+        changed = {udid: labels for udid, labels in done.items() if labels}
+        for udid, labels in changed.items():
+            logging.getLogger(LOGGER_NAME).info(
+                "Switched off on %s: %s", udid, ", ".join(labels)
+            )
+        return changed
 
     def _expire_health(self) -> None:
         with self._health_lock:
@@ -4277,6 +4346,41 @@ class DashboardState:
             result.get("method", "unknown"),
         )
         return {"ok": True, "udid": udid, "muted": muted, **result}
+
+    def set_devices_muted(self, muted: Any, target: Any = "all") -> Dict[str, Any]:
+        """Mute/unmute every connected phone (or the listed ones) at once.
+
+        Runs in parallel and returns right away: it is a volume change, so it
+        does not wait behind long jobs in the queue.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        if not isinstance(muted, bool):
+            raise ValueError("muted must be true or false")
+        udids = self._target_list(target)
+        connected = set(self.bot.device_ids)
+        if udids is None:
+            udids = [spec.udid for spec in self.rack.devices if spec.udid in connected]
+        if not udids:
+            raise RuntimeError("No connected devices. Run Connect all first.")
+
+        def one(udid: str) -> Tuple[str, Dict[str, Any]]:
+            try:
+                return udid, self.set_device_muted(udid, muted)
+            except DeviceNotConnectedError:
+                return udid, {"ok": False, "error": "device is not connected"}
+            except Exception as exc:  # noqa: BLE001 - reported per phone
+                return udid, {"ok": False, "error": _short_error(str(exc))}
+
+        with ThreadPoolExecutor(max_workers=min(8, len(udids))) as pool:
+            devices = dict(pool.map(one, udids))
+        ok = sum(1 for entry in devices.values() if entry.get("ok"))
+        return {
+            "ok": ok,
+            "failed": len(devices) - ok,
+            "muted": muted,
+            "devices": devices,
+        }
 
     def generate_ai_post_text(self, topic: Any = "", count: Any = 1) -> Dict[str, Any]:
         """Write one post text with the configured OpenRouter model.
@@ -5041,6 +5145,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 job = self.server.state.submit_connect(udids)
             elif parsed.path == "/api/disconnect":
                 job = self.server.state.submit_disconnect()
+            elif parsed.path == "/api/audio":
+                try:
+                    result = self.server.state.set_devices_muted(
+                        payload.get("muted"), payload.get("target", "all")
+                    )
+                except RuntimeError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+                    return
+                self._send_json(result, HTTPStatus.OK)
+                return
             elif parsed.path == "/api/apps/open":
                 job = self.server.state.submit_open_app(
                     payload.get("platform"), payload.get("target", "all")

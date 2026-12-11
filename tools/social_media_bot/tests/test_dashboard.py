@@ -2029,6 +2029,39 @@ class DashboardHttpTests(unittest.TestCase):
         patcher.start()
         return calls
 
+    def test_mute_all_mutes_every_connected_phone_and_restores_each(self):
+        self.bot.connect_devices(self.rack)
+        calls = self._patch_adb_shell()
+
+        status, body = self.request_json("/api/audio", "POST", {"muted": True})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["ok"], len(self.rack.devices))
+        self.assertEqual(body["failed"], 0)
+        devices = {d["udid"]: d for d in self.request_json("/api/status")[1]["devices"]}
+        self.assertTrue(all(d["muted"] for d in devices.values()))
+        set_zero = {udid for _adb, udid, args in calls if args[-2:] == ("--set", "0")}
+        self.assertEqual(set_zero, {spec.udid for spec in self.rack.devices})
+
+        # Unmute only one phone; it gets its own previous volume back (7)
+        status, body = self.request_json(
+            "/api/audio", "POST", {"muted": False, "target": ["d1"]}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["devices"]["d1"]["volume"], 7)
+        devices = {d["udid"]: d for d in self.request_json("/api/status")[1]["devices"]}
+        self.assertFalse(devices["d1"]["muted"])
+        self.assertTrue(devices["d0"]["muted"])
+
+    def test_mute_all_validates_its_input(self):
+        status, body = self.request_json("/api/audio", "POST", {"muted": True})
+        self.assertEqual(status, 409)  # nothing connected
+        self.bot.connect_devices(self.rack)
+        status, _ = self.request_json("/api/audio", "POST", {"muted": "yes"})
+        self.assertEqual(status, 400)
+        status, _ = self.request_json("/api/audio", "POST", {"muted": True, "target": ["nope"]})
+        self.assertEqual(status, 400)
+
     def test_audio_endpoint_mutes_and_restores_with_adb(self):
         self.bot.connect_devices(self.rack)
         calls = self._patch_adb_shell()
@@ -2956,6 +2989,15 @@ class AppiumAndAutoDeviceTests(unittest.TestCase):
         self.rack = load_rack(self.manifest)
         self.bot = DisconnectingBot(self.rack)
         self.appium = FakeAppium()
+        # The background health probe must not see phones plugged into the
+        # machine running the tests (the auto mode would add them)
+        for name, value in (
+            ("run_adb", "List of devices attached\n"),
+            ("prepare_phone", {"changed": [], "skipped": []}),
+        ):
+            patcher = mock.patch.object(dashboard, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def make_state(self, **kwargs):
         state = dashboard.DashboardState(
@@ -3252,6 +3294,54 @@ class HumanActivityPlatformTests(unittest.TestCase):
         self.assertIn("Campuran", done["label"])
         with self.assertRaises(ValueError):
             self.state.submit_human("d0", 5, platform="myspace")
+
+
+class PreparePhoneTests(unittest.TestCase):
+    def _fake(self, values):
+        calls = []
+
+        def fake(adb, udid, args, **kwargs):
+            calls.append(tuple(args))
+            if args[1] == "get":
+                return values.get(args[3])
+            return ""
+
+        return calls, fake
+
+    def test_samsung_pocket_protection_is_switched_off(self):
+        calls, fake = self._fake({"screen_off_pocket": "1\n"})
+        with mock.patch.object(dashboard, "_adb_shell", side_effect=fake):
+            result = dashboard.prepare_phone("adb", "PHONE")
+        self.assertEqual(result["changed"], ["Perlindungan dari sentuhan tidak sengaja"])
+        self.assertIn(("settings", "put", "system", "screen_off_pocket", "0"), calls)
+
+    def test_phones_without_the_setting_are_left_alone(self):
+        for value in ("null\n", "0\n", None):
+            calls, fake = self._fake({"screen_off_pocket": value})
+            with mock.patch.object(dashboard, "_adb_shell", side_effect=fake):
+                result = dashboard.prepare_phone("adb", "PHONE")
+            self.assertEqual(result["changed"], [])
+            self.assertFalse([c for c in calls if c[1] == "put"], value)
+
+    def test_connect_reports_what_was_switched_off(self):
+        rack = make_rack(2)
+        bot = FakeBot()
+        state = dashboard.DashboardState(bot, rack)
+        self.addCleanup(state.shutdown)
+        with mock.patch.object(
+            dashboard, "prepare_phone",
+            side_effect=lambda adb, udid: {"changed": ["Perlindungan dari sentuhan tidak sengaja"] if udid == "d1" else [], "skipped": []},
+        ):
+            done = wait_job(state, state.submit_connect()["id"])
+        self.assertEqual(done["result"]["prepared"], {"d1": ["Perlindungan dari sentuhan tidak sengaja"]})
+        self.assertIn("dimatikan: Perlindungan dari sentuhan tidak sengaja", done["message"])
+
+
+class AdbHelperNameTests(unittest.TestCase):
+    def test_audio_adb_helper_keeps_its_own_signature(self):
+        # Regression: a second "_adb_shell" once replaced this one and broke
+        # mute over adb (TypeError instead of None)
+        self.assertIsNone(dashboard._adb_shell("adb-that-does-not-exist", "X", ["true"]))
 
 
 class CloseAllAppsAdbTests(unittest.TestCase):
