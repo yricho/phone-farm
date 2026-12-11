@@ -184,9 +184,16 @@ hub) dan jangan menjalankan `adb kill-server` saat session aktif.
 
 ## Konsep rak 20 HP
 
-- **Port**: 20 HP memakai port berurutan `4723..4742` (lihat
-  `rack-01.example.json`). Port harus unik per HP karena tiap HP dilayani
-  proses Appium sendiri.
+- **Port**: secara bawaan 20 HP memakai port berurutan `4723..4742` (lihat
+  `rack-01.example.json`), yaitu satu server Appium per HP. Dengan
+  `"shared_appium": true` di manifest, semua HP memakai satu server (misalnya
+  semua `4723`), yang jauh lebih hemat RAM (lihat *Server Appium & deteksi HP
+  otomatis*).
+- **File rack per komputer**: `rack-01.json` dan `rack-01.state.json` tidak
+  disimpan di git, karena isinya berbeda di setiap komputer (HP, port, akun,
+  pemakaian harian). Di komputer baru, salin `rack-01.example.json` menjadi
+  `rack-01.json`, atau jalankan dashboard tanpa file itu lalu biarkan deteksi
+  HP otomatis mengisinya.
 - **Host**: satu host Appium (mis. `192.168.1.20`) dipakai semua HP; yang
   membedakan hanya port.
 - **Paralelisme**: `connect_devices()` meng connect HP secara paralel
