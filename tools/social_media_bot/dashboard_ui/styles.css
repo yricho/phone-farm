@@ -466,8 +466,12 @@ label.switch input:focus-visible + .track { box-shadow: 0 0 0 3px var(--accent-s
 
 /* "Aplikasi" menu: open a platform app / close apps on the chosen phones */
 .apps-menu-wrap { position: relative; }
+/* The toolbar's backdrop-filter makes its own stacking context, so the menu's
+   z-index only counts inside it: lift the whole toolbar while the menu is open
+   (only then, so the toolbar never covers the Aksi drawer). */
+.toolbar:has(.apps-menu:not([hidden])) { position: relative; z-index: 1000; }
 .apps-menu {
-  position: absolute; right: 0; top: calc(100% + 8px); z-index: 40; width: 300px;
+  position: absolute; right: 0; top: calc(100% + 8px); z-index: 1000; width: 300px;
   display: grid; gap: 8px; padding: 12px; border-radius: var(--radius, 12px);
   background: var(--card); border: 1px solid var(--line); box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
 }

@@ -3413,6 +3413,15 @@ class FakeAiText:
     def generate(self, topic=""):
         return self.generate_many(topic, 1)[0]
 
+    def rewrite_many(self, text, count=3):
+        self.calls.append(("rewrite", count))
+        if self.fail_after is not None and len(self.calls) > self.fail_after:
+            raise dashboard.AiTextError("OpenRouter: 429 rate limited")
+        if self.repeat:
+            return [text] * count
+        start = sum(c for _t, c in self.calls[:-1])
+        return [f"Versi {start + i + 1}: {text}" for i in range(count)]
+
 
 class RandomPostTextTests(unittest.TestCase):
     """Random post texts: AI first, offline texts when the AI cannot help."""
@@ -3490,6 +3499,88 @@ class RandomPostTextTests(unittest.TestCase):
             state.submit_action("post", "all", {"topic": 5}, text_mode="random")
         job = state.submit_action("post", "all", {"topic": "x" * 500}, text_mode="random")
         self.assertEqual(len(job["payload"]["topic"]), dashboard.MAX_TOPIC_LENGTH)
+
+
+class VariedPostTextTests(RandomPostTextTests):
+    """"vary": the operator's text, reworded so no two phones post the same."""
+
+    TEXT = "Promo kopi Rp15.000 hari ini, pesan di wa.me/62812 ya."
+
+    def run_vary(self, state, target="all", text=TEXT):
+        job = state.submit_action("post", target, {"text": text}, text_mode="vary")
+        return wait_job(state, job["id"])
+
+    def test_one_phone_keeps_the_text_and_the_rest_get_ai_rewrites(self):
+        ai = FakeAiText()
+        state = self.make_state(ai, count=7)
+        done = self.run_vary(state)
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertEqual(ai.calls, [("rewrite", 5), ("rewrite", 1)])
+        texts = [r["post_text"] for r in self.posted.values()]
+        self.assertEqual(len(set(texts)), 7)
+        self.assertEqual(texts.count(self.TEXT), 1)
+        sources = sorted(r["text_source"] for r in self.posted.values())
+        self.assertEqual(sources, ["ai"] * 6 + ["original"])
+        self.assertIn("teks: 1 asli, 6 AI", done["message"])
+
+    def test_rewrites_that_lose_the_link_or_price_are_replaced_offline(self):
+        class Careless(FakeAiText):
+            def rewrite_many(self, text, count=3):
+                self.calls.append(("rewrite", count))
+                return ["Promo kopi murah hari ini!", f"Lagi promo: {text}"][:count]
+
+        state = self.make_state(Careless(), count=4)
+        done = self.run_vary(state)
+
+        texts = [r["post_text"] for r in self.posted.values()]
+        self.assertEqual(len(set(texts)), 4)
+        for text in texts:
+            self.assertIn("Rp15.000", text)
+            self.assertIn("wa.me/62812", text)
+        self.assertIn("mengubah tautan/angka", done["message"])
+
+    def test_without_ai_every_other_phone_gets_an_offline_variation(self):
+        state = self.make_state(None, count=5)
+        done = self.run_vary(state)
+
+        texts = [r["post_text"] for r in self.posted.values()]
+        self.assertEqual(len(set(texts)), 5)
+        self.assertTrue(all("wa.me/62812" in t for t in texts))
+        self.assertIn("teks: 1 asli, 4 cadangan (AI tidak aktif)", done["message"])
+
+    def test_ai_failure_falls_back_to_offline_variations(self):
+        state = self.make_state(FakeAiText(fail_after=0), count=3)
+        done = self.run_vary(state)
+        self.assertEqual(len({r["post_text"] for r in self.posted.values()}), 3)
+        self.assertIn("429", done["message"])
+
+    def test_separate_single_phone_jobs_never_repeat_a_version(self):
+        state = self.make_state(None, count=4)
+        texts = []
+        for udid in ["d0", "d1", "d2", "d3"]:
+            done = self.run_vary(state, target=udid)
+            texts.append(done["result"]["devices"][udid]["result"]["post_text"])
+        self.assertEqual(len(set(texts)), 4)
+        self.assertNotIn(self.TEXT, texts)  # every chosen phone is reworded
+
+    def test_vary_needs_a_text_and_is_post_only(self):
+        state = self.make_state(None, count=1)
+        with self.assertRaises(ValueError):
+            state.submit_action("post", "all", {}, text_mode="vary")
+        with self.assertRaises(ValueError):
+            state.submit_action("follow", "all", {"username": "x"}, text_mode="vary")
+        job = state.submit_action("post", "all", {"text": "Halo"}, text_mode="vary")
+        self.assertEqual(job["payload"]["text_mode"], "vary")
+        self.assertIn("variasi per HP", job["label"])
+
+    def test_random_mode_offline_texts_never_repeat(self):
+        state = self.make_state(None, count=1)
+        repeating = mock.Mock()
+        repeating.generate.side_effect = ["Sama.", "Sama.", "Beda."]
+        state.post_text_generator = repeating
+        texts, _note = state._random_post_texts(2)
+        self.assertEqual([t for t, _s in texts], ["Sama.", "Beda."])
 
 
 class AdbHelperNameTests(unittest.TestCase):

@@ -1181,6 +1181,34 @@ dengan **Uji tanpa kirim**.
 API: `POST /api/action {"action": "post", "text_mode": "random",
 "params": {"topic": "opsional"}, ...}`.
 
+### Posting teks sendiri tanpa kembar (Variasi teks per HP)
+
+Kalau Anda ingin memposting **teks Anda sendiri** (promo, pengumuman) ke
+banyak HP tanpa 20 salinan yang persis sama, nyalakan **Variasi teks per HP**
+di form **Posting**. Saklar ini tidak bisa menyala bersamaan dengan **Teks acak
+per HP**.
+
+- Untuk target *semua HP*, satu HP memposting teks asli. HP lain mendapat
+  versi parafrase.
+- **AI dulu:** AI menulis ulang teks Anda, 5 versi per request. Versi yang
+  kehilangan atau mengubah **tautan** (`https://…`, `wa.me/…`, `bit.ly/…`),
+  **@mention**, **#tagar**, atau **angka** (harga, nomor HP, tanggal) dibuang
+  otomatis.
+- **Cadangan offline:** HP yang belum mendapat versi (AI mati, gagal, atau
+  lewat 75 detik) memakai variasi offline. Variasi ini mengganti pembuka,
+  penutup, emoji, sinonim sehari-hari (`tidak`/`nggak`, `terima kasih`/
+  `makasih`, …), dan tanda baca akhir. Tautan dan angka tidak pernah disentuh.
+- Kalau Anda memilih beberapa HP tertentu, UI mengirim satu job per HP.
+  Setiap HP tetap mendapat versi berbeda, karena dashboard mengingat versi
+  yang sudah dipakai untuk teks yang sama.
+
+Pesan job menyebutkan sumbernya, misalnya
+`teks: 1 asli, 15 AI, 4 cadangan (…)`. Detail job mencatat `text_source`
+(`original`/`ai`/`dummy`) per HP.
+
+API: `POST /api/action {"action": "post", "text_mode": "vary",
+"params": {"text": "Teks Anda"}, ...}`.
+
 ### Pengaturan HP yang menghalangi bot (dimatikan saat connect)
 
 Setiap kali HP disambungkan (Connect, deteksi otomatis, atau setelah restart

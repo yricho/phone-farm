@@ -451,6 +451,49 @@ class DashboardUiSmokeTests(unittest.TestCase):
         )
         self.assertTrue(follow)
 
+    def test_vary_text_switch_keeps_the_text_and_excludes_random(self):
+        state = self._evaluate(
+            "(() => { const b = document.getElementById('bulk-toggle');"
+            "b.checked = false; b.dispatchEvent(new Event('change'));"
+            "const s = document.getElementById('action');"
+            "s.value = 'post'; s.dispatchEvent(new Event('change'));"
+            "const r = document.getElementById('random-text-toggle');"
+            "r.checked = true; r.dispatchEvent(new Event('change'));"
+            "const v = document.getElementById('vary-text-toggle');"
+            "v.checked = true; v.dispatchEvent(new Event('change'));"
+            "const text = document.querySelector('#fields [data-field=\"text\"]');"
+            "const out = { wrap: !document.getElementById('vary-text-wrap').hidden,"
+            "random: r.checked, vary: v.checked,"
+            "textHidden: text.closest('label').hidden,"
+            "topic: !document.getElementById('random-topic-wrap').hidden };"
+            "v.checked = false; v.dispatchEvent(new Event('change'));"
+            "return out; })()",
+            100,
+        )
+        self.assertEqual(
+            state,
+            {"wrap": True, "random": False, "vary": True, "textHidden": False, "topic": False},
+        )
+
+    def test_apps_menu_is_drawn_above_everything(self):
+        state = self._evaluate(
+            "(() => { const btn = document.getElementById('apps-button');"
+            "const menu = document.getElementById('apps-menu');"
+            "const bar = document.querySelector('.toolbar');"
+            "if (menu.hidden) btn.click();"
+            "const r = menu.getBoundingClientRect();"
+            "const top = document.elementFromPoint(r.left + r.width / 2, r.bottom - 6);"
+            "const out = { open: !menu.hidden, onTop: menu.contains(top),"
+            "barZ: getComputedStyle(bar).zIndex };"
+            "btn.click();"
+            "out.closedZ = getComputedStyle(bar).zIndex;"
+            "return out; })()",
+            101,
+        )
+        self.assertEqual(
+            state, {"open": True, "onTop": True, "barZ": "1000", "closedZ": "auto"}
+        )
+
     def test_post_action_shows_the_ai_text_row(self):
         self._evaluate("document.getElementById('open-action').click()", 60)
         self._evaluate(

@@ -139,6 +139,8 @@
     dryRunWrap: $("dry-run-wrap"),
     randomTextWrap: $("random-text-wrap"),
     randomText: $("random-text-toggle"),
+    varyTextWrap: $("vary-text-wrap"),
+    varyText: $("vary-text-toggle"),
     randomTopicWrap: $("random-topic-wrap"),
     randomTopic: $("random-topic"),
     dryRun: $("dry-run-toggle"),
@@ -1227,10 +1229,26 @@
     return !els.randomTextWrap.hidden && els.randomText.checked;
   }
 
+  // "Variasi teks per HP": the operator's text, reworded for every phone.
+  function varyTextOn() {
+    return !els.varyTextWrap.hidden && els.varyText.checked;
+  }
+
+  // The per-phone text mode sent with a post job ("same" = identical text).
+  function textMode() {
+    if (randomTextOn()) return "random";
+    if (varyTextOn()) return "vary";
+    return "same";
+  }
+
   function syncRandomText() {
     const allowed = els.action.value === "post" && !els.bulkToggle.checked;
     els.randomTextWrap.hidden = !allowed;
-    if (!allowed) els.randomText.checked = false;
+    els.varyTextWrap.hidden = !allowed;
+    if (!allowed) {
+      els.randomText.checked = false;
+      els.varyText.checked = false;
+    }
     const on = randomTextOn();
     els.randomTopicWrap.hidden = !on;
     const field = textField();
@@ -1241,6 +1259,9 @@
     els.randomTextWrap.querySelector("small").textContent = status && status.enabled
       ? "AI menulis teks berbeda untuk setiap HP. Kalau AI gagal atau kurang, sisanya diisi teks cadangan acak."
       : "AI tidak aktif: setiap HP mendapat teks cadangan acak yang berbeda.";
+    els.varyTextWrap.querySelector("small").textContent = status && status.enabled
+      ? "Teks Anda diparafrase AI untuk setiap HP agar tidak identik. Link, @mention, tagar, dan angka tidak diubah. Kalau AI gagal, dipakai variasi offline."
+      : "Setiap HP mendapat variasi teks Anda (pembuka, penutup, emoji, sinonim). Link, @mention, tagar, dan angka tidak diubah.";
   }
 
   function syncModeControls() {
@@ -1484,9 +1505,16 @@
       };
     }
     if ((action === "post" || action === "comment" || action === "reply") && phones > 1) {
+      const mode = action === "post" ? textMode() : "same";
+      const what = {
+        random: `Setiap HP memposting teks acak yang berbeda, terlihat publik dari ${phones} akun.`,
+        vary: `Teks Anda diparafrase per HP (tidak identik), terlihat publik dari ${phones} akun.`,
+        same: `Teks yang sama akan terlihat publik dari ${phones} akun.`
+          + (action === "post" ? " Nyalakan “Variasi teks per HP” agar tidak identik." : ""),
+      }[mode];
       return {
         title: `${label} di ${phones} HP?`,
-        body: [`Teks yang sama akan terlihat publik dari ${phones} akun.`, "Tip: nyalakan “Uji tanpa kirim” dulu untuk mengecek."],
+        body: [what, "Tip: nyalakan “Uji tanpa kirim” dulu untuk mengecek."],
         confirmLabel: `Kirim dari ${phones} HP`,
       };
     }
@@ -1546,7 +1574,7 @@
           ? { platform: platform.key, action, target: udid, items }
           : { platform: platform.key, action, target: udid, params };
         if (dryRun) body.dry_run = true;
-        if (!items && randomTextOn()) body.text_mode = "random";
+        if (!items && textMode() !== "same") body.text_mode = textMode();
         const job = await post(items ? "/api/bulk" : "/api/action", body);
         ids.push(job.id);
       }
@@ -1853,7 +1881,14 @@
   els.action.addEventListener("change", renderFields);
   els.bulkToggle.addEventListener("change", syncModeControls);
   els.dryRun.addEventListener("change", syncModeControls);
-  els.randomText.addEventListener("change", syncModeControls);
+  els.randomText.addEventListener("change", () => {
+    if (els.randomText.checked) els.varyText.checked = false;
+    syncModeControls();
+  });
+  els.varyText.addEventListener("change", () => {
+    if (els.varyText.checked) els.randomText.checked = false;
+    syncModeControls();
+  });
   els.bulkItems.addEventListener("input", renderBulkPreview);
   els.form.addEventListener("submit", submitAction);
   els.connectAll.addEventListener("click", () => connectDevices(null, els.connectAll));
