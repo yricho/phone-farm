@@ -145,5 +145,17 @@ class LoadRackTests(unittest.TestCase):
                 load_rack(manifest)
 
 
+class SharedAppiumTests(unittest.TestCase):
+    def test_phones_may_share_a_port_only_in_shared_mode(self):
+        devices = [{"udid": "a", "appium_port": 4723}, {"udid": "b", "appium_port": 4723}]
+        with self.assertRaisesRegex(ValueError, "shared_appium"):
+            load_rack({"devices": devices})
+        rack = load_rack({"shared_appium": True, "devices": devices})
+        self.assertTrue(rack.shared_appium)
+        self.assertEqual(rack.device_map, {"a": 4723, "b": 4723})
+        with self.assertRaises(ValueError):
+            load_rack({"shared_appium": "yes", "devices": devices})
+
+
 if __name__ == "__main__":
     unittest.main()

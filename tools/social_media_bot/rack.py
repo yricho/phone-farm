@@ -80,6 +80,9 @@ class Rack:
     devices: List[DeviceSpec]
     host: Optional[str] = None
     allow_empty: bool = False
+    #: One Appium server serves every phone (``"shared_appium": true``): the
+    #: phones may share an ``appium_port``. Saves one Node process per phone.
+    shared_appium: bool = False
 
     def __post_init__(self) -> None:
         if not self.devices and not self.allow_empty:
@@ -90,8 +93,11 @@ class Rack:
             raise ValueError(f"duplicate udid in rack {self.name!r}")
 
         ports = [device.appium_port for device in self.devices]
-        if len(set(ports)) != len(ports):
-            raise ValueError(f"duplicate appium_port in rack {self.name!r}")
+        if len(set(ports)) != len(ports) and not self.shared_appium:
+            raise ValueError(
+                f"duplicate appium_port in rack {self.name!r} "
+                '(set "shared_appium": true to let phones share one server)'
+            )
 
         if self.host is not None and not str(self.host).strip():
             raise ValueError("rack host must be a non-empty string when provided")
@@ -161,7 +167,12 @@ def load_rack(source: Union[str, Path, Mapping[str, Any]]) -> Rack:
 
     name = str(payload.get("rack") or payload.get("name") or "rack")
     host = payload.get("host")
-    return Rack(name=name, devices=specs, host=str(host) if host else None)
+    shared = payload.get("shared_appium", False)
+    if not isinstance(shared, bool):
+        raise ValueError("'shared_appium' must be true or false")
+    return Rack(
+        name=name, devices=specs, host=str(host) if host else None, shared_appium=shared
+    )
 
 
 def sequential_rack(

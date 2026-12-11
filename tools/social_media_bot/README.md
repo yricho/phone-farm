@@ -1156,6 +1156,31 @@ Baris **Stream** di panel menampilkan sumber frame dan fps.
 - **Layar penuh**: tombol di pojok tile (atau klik dua kali) membuka live view.
 - **Tema**: tombol di sidebar (otomatis / terang / gelap).
 
+### Posting dengan teks acak per HP (AI, cadangan otomatis)
+
+Di form **Posting**, nyalakan **Teks acak per HP**. Setiap HP mendapat teks
+yang berbeda, jadi 20 HP tidak memposting status yang sama.
+
+1. **AI dulu** (OpenRouter, bila kunci terpasang): teks diminta sekaligus di
+   awal job, 5 versi per request. 20 HP berarti 4 request, bukan 20.
+   **Topik** boleh diisi, misalnya `kopi sore`; kalau kosong, AI menulis
+   status sesuai waktu.
+2. **Cadangan otomatis:** kalau AI tidak aktif, gagal (rate limit, kunci
+   salah, jaringan), mengulang teks yang sama, atau lewat batas 75 detik,
+   HP yang belum dapat teks memakai teks acak offline. Bank frasa offline
+   berisi ±160 aktivitas sesuai waktu (pagi/siang/sore/malam), perasaan,
+   pertanyaan, renungan, sapaan, doa, kalimat khusus setiap hari, emoji, dan
+   hashtag. Dari 5.000 percobaan, ±4.500 teks berbeda, dan teks yang baru
+   dipakai dihindari.
+
+Pesan job menyebutkan sumber teks, misalnya
+`Facebook post: 7 ok, 0 failed · teks: 5 AI, 2 cadangan (OpenRouter: 429 …)`.
+Detail job mencatat `text_source` (`ai`/`dummy`) per HP. Bisa digabung
+dengan **Uji tanpa kirim**.
+
+API: `POST /api/action {"action": "post", "text_mode": "random",
+"params": {"topic": "opsional"}, ...}`.
+
 ### Pengaturan HP yang menghalangi bot (dimatikan saat connect)
 
 Setiap kali HP disambungkan (Connect, deteksi otomatis, atau setelah restart
@@ -1235,6 +1260,19 @@ mesin ini (`127.0.0.1`/`localhost`).
   `ANDROID_HOME` diisi dari `~/Library/Android/sdk` bila kosong. Untuk
   executable lain, isi `GADS_APPIUM_BIN=/path/ke/appium`.
 
+**Mode server** (pilihan di kartu *Server Appium*):
+
+| Mode | Proses Appium untuk 20 HP | RAM server (diukur menganggur, ±169 MB per server) | Cocok untuk |
+| --- | --- | --- | --- |
+| **Satu server untuk semua HP** (`"shared_appium": true`) | 1 (port 4723) | ±170 MB + sedikit per sesi | laptop/PC dengan RAM kecil (4–8 GB) |
+| Satu server per HP | 20 (4723–4742) | ±3,4 GB | PC dengan RAM besar; satu server macet tidak memengaruhi HP lain |
+
+Saat mode diganti, HP diputus, manifest ditulis ulang, server yang tidak
+terpakai dimatikan, lalu HP disambungkan lagi. Di mode bersama, **Restart**
+memengaruhi semua HP, dan HP baru dari deteksi otomatis memakai server yang
+sama. Setiap HP tetap mendapat `systemPort` sendiri berdasarkan urutannya di
+rack (8200, 8201, …), sehingga sesi tidak bentrok.
+
 **Deteksi HP otomatis** (sakelar di sidebar, aktif secara bawaan) memeriksa
 `adb devices` tiap ~5 detik:
 
@@ -1251,7 +1289,8 @@ Matikan lewat sakelar, atau jalankan dashboard dengan `--no-auto-devices`.
 Pilihan terakhir di sakelar diingat di file state.
 
 Agar 20 sesi tidak berebut port, setiap HP lokal mendapat `systemPort`
-UiAutomator2 sendiri: port Appium 4723 → 8200, 4724 → 8201, dan seterusnya.
+UiAutomator2 sendiri berdasarkan urutannya di rack: HP ke-1 → 8200, HP ke-2
+→ 8201, dan seterusnya. Ini berlaku juga di mode satu server.
 Sebelum membuat sesi, forward `adb` lama milik HP itu (sisa sesi yang tidak
 ditutup, misalnya saat dashboard crash) dihapus. Tanpa itu muncul error
 *"local port #8200 is busy"*.

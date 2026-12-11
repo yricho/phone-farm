@@ -428,6 +428,29 @@ class DashboardUiSmokeTests(unittest.TestCase):
         self.assertEqual(result["tileMute"], True)
         self.assertIn(result["muteAll"], {"Mute semua", "Bunyikan semua"})
 
+    def test_random_text_switch_replaces_the_text_field(self):
+        state = self._evaluate(
+            "(() => { const b = document.getElementById('bulk-toggle');"
+            "b.checked = false; b.dispatchEvent(new Event('change'));"
+            "const s = document.getElementById('action');"
+            "s.value = 'post'; s.dispatchEvent(new Event('change'));"
+            "const r = document.getElementById('random-text-toggle');"
+            "r.checked = true; r.dispatchEvent(new Event('change'));"
+            "const text = document.querySelector('#fields [data-field=\"text\"]');"
+            "return { wrap: !document.getElementById('random-text-wrap').hidden,"
+            "topic: !document.getElementById('random-topic-wrap').hidden,"
+            "textHidden: text.closest('label').hidden }; })()",
+            98,
+        )
+        self.assertEqual(state, {"wrap": True, "topic": True, "textHidden": True})
+        follow = self._evaluate(
+            "(() => { const s = document.getElementById('action');"
+            "s.value = 'follow'; s.dispatchEvent(new Event('change'));"
+            "return document.getElementById('random-text-wrap').hidden; })()",
+            99,
+        )
+        self.assertTrue(follow)
+
     def test_post_action_shows_the_ai_text_row(self):
         self._evaluate("document.getElementById('open-action').click()", 60)
         self._evaluate(

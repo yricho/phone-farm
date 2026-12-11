@@ -137,6 +137,10 @@ APPIUM_PARALLEL = 4
 #: A server the auto mode started is not started again for this long, so a
 #: server that crashes on boot does not loop.
 APPIUM_AUTO_COOLDOWN = 90.0
+#: First Appium port, and the UiAutomator2 systemPort range (one per phone).
+DEFAULT_APPIUM_PORT = 4723
+SYSTEM_PORT_BASE = 8200
+SYSTEM_PORT_SPAN = 100
 #: Hosts whose Appium servers run on this machine (and can be managed).
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1"}
 
@@ -150,6 +154,18 @@ def _short_error(message: Optional[str], limit: int = CONNECT_ERROR_LIMIT) -> st
     if len(text) <= limit:
         return text
     return text[: limit - 1].rstrip() + "…"
+
+
+def _text_source_note(texts: Mapping[str, Tuple[str, str]], ai_note: str) -> str:
+    """``" · teks: 3 AI, 1 cadangan (alasan)"`` for random-text posts."""
+    if not texts:
+        return ""
+    ai = sum(1 for _text, source in texts.values() if source == "ai")
+    dummy = len(texts) - ai
+    parts = [f"{ai} AI"] if ai else []
+    if dummy:
+        parts.append(f"{dummy} cadangan" + (f" ({ai_note})" if ai_note else ""))
+    return " · teks: " + ", ".join(parts)
 
 
 def _switch_active_note(action: str, devices: Dict[str, Any]) -> str:
@@ -986,6 +1002,12 @@ KEYCODES: Dict[str, int] = {
 
 #: ``text_mode`` values accepted by ``submit_action``.
 TEXT_MODES = ("same", "random")
+#: Random post texts: seconds the AI may spend on one job before the rest of
+#: the phones get offline texts, and texts asked for per AI request.
+AI_TEXT_BUDGET = 75.0
+AI_TEXT_BATCH = 5
+#: Longest optional topic for random AI texts.
+MAX_TOPIC_LENGTH = 200
 
 #: Action name -> callable(driver, **params).
 ACTIONS: Dict[str, Callable[..., Any]] = {
@@ -2655,9 +2677,14 @@ class DashboardState:
             raise ValueError(f"{adapter.label} cannot dry-run {action!r}")
 
         required = adapter.info.required_fields(action)
+        topic = ""
         if random_text:
-            # The text is generated per device at run time
-            params = {k: v for k, v in params.items() if k != "text"}
+            # The text is generated per device at run time (AI, else offline)
+            topic = params.get("topic") or ""
+            if not isinstance(topic, str):
+                raise ValueError("topic must be text")
+            topic = " ".join(topic.split())[:MAX_TOPIC_LENGTH]
+            params = {k: v for k, v in params.items() if k not in {"text", "topic"}}
             required = tuple(field for field in required if field != "text")
         missing = [
             field
@@ -2689,6 +2716,8 @@ class DashboardState:
         }
         if random_text:
             payload["text_mode"] = "random"
+            if topic:
+                payload["topic"] = topic
         if dry_run:
             payload["dry_run"] = True
             label = f"[Uji] {label}"
@@ -3058,6 +3087,8 @@ class DashboardState:
                 result, message = self._do_close_all(payload)
             elif job_type == "auto_add":
                 result, message = self._do_auto_add(payload)
+            elif job_type == "appium_mode":
+                result, message = self._do_appium_mode(payload)
             else:  # pragma: no cover - guarded by _submit callers
                 raise ValueError(f"unknown job type {job_type!r}")
         except _JobCancelled as exc:
@@ -3112,11 +3143,7 @@ class DashboardState:
         if not selected:
             return {"connected": [], "failed": []}, "No devices selected"
 
-        subset = Rack(
-            name=f"{self.rack.name}-subset",
-            devices=selected,
-            host=self.rack.host,
-        )
+        subset = self._connect_rack(selected)
         connected = self.bot.connect_devices(subset, continue_on_error=True)
         failed = [spec.udid for spec in selected if spec.udid not in connected]
         reasons = dict(getattr(self.bot, "last_connect_failures", None) or {})
@@ -3673,6 +3700,26 @@ class DashboardState:
 
         random_text = payload.get("text_mode") == "random"
         dry_run = bool(payload.get("dry_run"))
+        texts: Dict[str, Tuple[str, str]] = {}
+        ai_note = ""
+        if random_text:
+            phones = [target] if target != "all" else list(self.bot.device_ids)
+            generated, ai_note = self._random_post_texts(len(phones), payload.get("topic", ""))
+            texts = dict(zip(phones, generated))
+
+        def random_params(udid: str) -> Dict[str, Any]:
+            text, source = texts.get(udid) or (self.post_text_generator.generate(), "dummy")
+            logging.getLogger(LOGGER_NAME).info(
+                "Random post text for %s (%s): %s", udid, source, text.replace("\n", " ")
+            )
+            return dict(params, text=text)
+
+        def tag(udid: str, value: Any) -> Any:
+            # Which source wrote this phone's text (shown in the job details)
+            serialized = _serialize(value)
+            if random_text and isinstance(serialized, dict):
+                serialized["text_source"] = (texts.get(udid) or ("", "dummy"))[1]
+            return serialized
 
         def run(driver: Any, udid: str) -> Any:
             driver = self._live_driver(driver, udid)
@@ -3680,14 +3727,7 @@ class DashboardState:
             if dry_run:
                 return run_dry(driver, udid)
             if random_text:
-                call_params = dict(
-                    params, text=self.post_text_generator.generate()
-                )
-                logging.getLogger(LOGGER_NAME).info(
-                    "Random post text for %s: %s",
-                    udid,
-                    call_params["text"].replace("\n", " "),
-                )
+                call_params = random_params(udid)
             key = ""
             try:
                 key = self._gate(platform_key, action, udid, call_params)
@@ -3705,12 +3745,12 @@ class DashboardState:
             self._audit(platform_key, action, udid, key, True)
             if action == "switch":
                 self._remember_switch(udid, value, adapter)
-            return _serialize(value)
+            return tag(udid, value)
 
         def run_dry(driver: Any, udid: str) -> Any:
             call_params = dict(params)
             if random_text:
-                call_params["text"] = self.post_text_generator.generate()
+                call_params = random_params(udid)
             key = ""
             try:
                 key = self._check_allowlist(action, call_params)
@@ -3724,7 +3764,7 @@ class DashboardState:
                 )
                 raise
             self._audit(platform_key, action, udid, key, True, dry_run=True)
-            return _serialize(value)
+            return tag(udid, value)
 
         if target != "all":
             driver = self.bot.get_driver(target)
@@ -3738,6 +3778,7 @@ class DashboardState:
                 ("Uji tanpa kirim · " if dry_run else "")
                 + f"{adapter.label} {action} on {target}: ok"
                 f"{_switch_active_note(action, devices)}"
+                f"{_text_source_note(texts, ai_note)}"
             )
 
         if not self.bot.device_ids:
@@ -3761,6 +3802,7 @@ class DashboardState:
             message = f"Uji tanpa kirim · {message}"
         # Which profile became active matters, especially for "next".
         message += _switch_active_note(action, devices)
+        message += _text_source_note(texts, ai_note)
         if first_error:
             message += f" · {first_error}"
         return {
@@ -3768,6 +3810,51 @@ class DashboardState:
             "failed": failed,
             "devices": devices,
         }, message
+
+    def _random_post_texts(self, count: int, topic: str = "") -> Tuple[List[Tuple[str, str]], str]:
+        """*count* different post texts: AI first, offline texts for the rest.
+
+        The AI is asked in batches (one request writes several versions) until
+        every phone has a text, the AI fails, or :data:`AI_TEXT_BUDGET` runs
+        out. Returns ``([(text, "ai"|"dummy"), ...], why_the_ai_stopped)``.
+        """
+        texts: List[Tuple[str, str]] = []
+        seen: set = set()
+        note = ""
+        generator = self._ai_text
+        if generator is not None and count > 0:
+            many = getattr(generator, "generate_many", None)
+            deadline = time.monotonic() + AI_TEXT_BUDGET
+            attempts = 0
+            while len(texts) < count and time.monotonic() < deadline:
+                attempts += 1
+                if attempts > count // AI_TEXT_BATCH + 3:
+                    break  # the model keeps repeating itself
+                need = count - len(texts)
+                try:
+                    batch = (
+                        many(topic, min(need, AI_TEXT_BATCH))
+                        if callable(many)
+                        else [generator.generate(topic)]
+                    )
+                except Exception as exc:  # noqa: BLE001 - fall back to offline texts
+                    note = _short_error(str(exc))
+                    logging.getLogger(LOGGER_NAME).warning(
+                        "AI post text failed, using offline texts: %s", note
+                    )
+                    break
+                for text in batch or []:
+                    text = (text or "").strip()
+                    if text and text not in seen and len(texts) < count:
+                        seen.add(text)
+                        texts.append((text, "ai"))
+            if len(texts) < count and not note:
+                note = "AI tidak menulis cukup teks"
+        elif generator is None:
+            note = "AI tidak aktif"
+        while len(texts) < count:
+            texts.append((self.post_text_generator.generate(), "dummy"))
+        return texts, note
 
     def _remember_account(self, udid: str, name: str, accounts: Sequence[str] = ()) -> None:
         if not name:
@@ -3989,9 +4076,7 @@ class DashboardState:
     def _connect_specs(self, specs: Sequence[DeviceSpec]) -> List[str]:
         if not specs:
             return []
-        subset = Rack(
-            name=f"{self.rack.name}-subset", devices=list(specs), host=self.rack.host
-        )
+        subset = self._connect_rack(specs)
         try:
             connected = list(self.bot.connect_devices(subset, continue_on_error=True))
         except Exception:
@@ -4034,6 +4119,132 @@ class DashboardState:
         with self._health_lock:
             self._health = dict(self._health, at=-DEVICE_HEALTH_TTL)
 
+    def _shared_port(self) -> Optional[int]:
+        """The one Appium port of a shared rack, ``None`` otherwise."""
+        if not self.rack.shared_appium:
+            return None
+        ports = sorted({int(spec.appium_port) for spec in self.rack.devices})
+        return ports[0] if ports else DEFAULT_APPIUM_PORT
+
+    def _connect_rack(self, specs: Sequence[DeviceSpec]) -> Rack:
+        """Subset rack for a connect, each phone with its own systemPort.
+
+        UiAutomator2 forwards one host port per session. The port is taken
+        from the phone's place in the rack (8200, 8201, ...), so it stays
+        unique when every phone shares one Appium server. Only for Appium on
+        this machine; a value set in the manifest wins.
+        """
+        host = str(getattr(self.bot, "host", self.rack.host or "127.0.0.1") or "")
+        order = {spec.udid: index for index, spec in enumerate(self.rack.devices)}
+        prepared: List[DeviceSpec] = []
+        for spec in specs:
+            options = dict(spec.connect_options)
+            index = order.get(spec.udid)
+            if host in LOCAL_HOSTS and index is not None and index < SYSTEM_PORT_SPAN:
+                extra = dict(options.get("extra_capabilities") or {})
+                if "appium:systemPort" not in extra and "systemPort" not in extra:
+                    extra["appium:systemPort"] = SYSTEM_PORT_BASE + index
+                options["extra_capabilities"] = extra
+            prepared.append(
+                DeviceSpec(udid=spec.udid, appium_port=spec.appium_port, connect_options=options)
+            )
+        return Rack(
+            name=f"{self.rack.name}-subset",
+            devices=prepared,
+            host=self.rack.host,
+            shared_appium=True,  # a subset may hold phones of one shared server
+        )
+
+    def submit_appium_mode(self, shared: Any) -> Dict[str, Any]:
+        """Queue switching between one shared server and one server per phone."""
+        self._require_appium()
+        if not isinstance(shared, bool):
+            raise ValueError("shared must be true or false")
+        if self._manifest_path is None:
+            raise ValueError("Manifest path tidak tersedia; jalankan dashboard dengan --manifest")
+        if not self.rack.devices:
+            raise ValueError("rack masih kosong")
+        label = "Mode Appium: satu server untuk semua HP" if shared else "Mode Appium: satu server per HP"
+        return self._submit("appium_mode", {"shared": shared}, label)
+
+    def _do_appium_mode(self, payload: Dict[str, Any]) -> Any:
+        manager = self._require_appium()
+        shared = bool(payload.get("shared"))
+        old_ports = sorted({int(spec.appium_port) for spec in self.rack.devices})
+        if shared:
+            port = old_ports[0] if old_ports else DEFAULT_APPIUM_PORT
+            new_ports = {spec.udid: port for spec in self.rack.devices}
+        else:
+            # 4723, 4724, ... in rack order (ports held by other programs skipped)
+            used: set = set()
+            new_ports = {}
+            for spec in self.rack.devices:
+                port = self._next_free_port(used)
+                used.add(port)
+                new_ports[spec.udid] = port
+        unchanged = shared == self.rack.shared_appium and all(
+            int(spec.appium_port) == new_ports[spec.udid] for spec in self.rack.devices
+        )
+        if unchanged:
+            return {"ok": 1, "failed": 0, "ports": old_ports}, "Mode Appium tidak berubah"
+
+        connected = [spec.udid for spec in self.rack.devices if spec.udid in self.bot.device_ids]
+        for udid in connected:
+            self.screen_streams.close_device(udid)
+            try:
+                self.bot.disconnect_device(udid, ignore_missing=True)
+            except Exception:
+                logging.getLogger(LOGGER_NAME).debug("disconnect %s failed", udid, exc_info=True)
+
+        specs = [
+            DeviceSpec(udid=spec.udid, appium_port=new_ports[spec.udid],
+                       connect_options=dict(spec.connect_options))
+            for spec in self.rack.devices
+        ]
+        rack = Rack(name=self.rack.name, devices=specs, host=self.rack.host, shared_appium=shared)
+        with self._lock:
+            self._write_manifest(rack)
+            self.rack = rack
+
+        wanted = sorted(set(new_ports.values()))
+        stopped: List[int] = []
+        for port in sorted(set(old_ports) - set(wanted)):
+            # Servers nobody uses any more: give their memory back
+            try:
+                if manager.stop(port).get("action") == "stopped":
+                    stopped.append(port)
+            except (AppiumManagerError, ValueError, OSError):
+                logging.getLogger(LOGGER_NAME).info("Left Appium on port %s running", port)
+            self._auto_started.pop(port, None)
+
+        def start(port: int) -> Tuple[int, Dict[str, Any]]:
+            try:
+                return port, {"ok": True, "action": manager.start(port).get("action")}
+            except (AppiumManagerError, ValueError, OSError) as exc:
+                return port, {"ok": False, "error": str(exc)}
+
+        started = self._parallel(start, wanted)
+        reconnected = self._connect_specs([s for s in rack.devices if s.udid in connected])
+        self._expire_health()
+        failed_ports = [p for p, entry in started.items() if not entry["ok"]]
+        mode = "satu server untuk semua HP" if shared else "satu server per HP"
+        message = (
+            f"Mode Appium: {mode} · port {', '.join(map(str, wanted))}"
+            f" · {len(reconnected)}/{len(connected)} HP disambung lagi"
+        )
+        if stopped:
+            message += f" · server dimatikan: {', '.join(map(str, stopped))}"
+        if failed_ports:
+            message += f" · gagal start: {', '.join(map(str, failed_ports))}"
+        return {
+            "ok": len(wanted) - len(failed_ports),
+            "failed": len(failed_ports),
+            "shared": shared,
+            "ports": wanted,
+            "stopped": stopped,
+            "reconnected": reconnected,
+        }, message
+
     def set_auto_devices(self, enabled: Any) -> Dict[str, Any]:
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be true or false")
@@ -4063,8 +4274,10 @@ class DashboardState:
                 for spec in self.rack.devices
             }
             added: List[DeviceSpec] = []
+            shared_port = self._shared_port()
             for serial in fresh:
-                port = self._next_free_port(ports)
+                # Shared mode: every phone talks to the one server
+                port = shared_port if shared_port else self._next_free_port(ports)
                 ports.add(port)
                 number = 1
                 while f"slot-{number:02d}" in slots:
@@ -4072,7 +4285,12 @@ class DashboardState:
                 slot = f"slot-{number:02d}"
                 slots.add(slot)
                 added.append(DeviceSpec(udid=serial, appium_port=port, connect_options={"device_name": slot}))
-            rack = Rack(name=self.rack.name, devices=list(self.rack.devices) + added, host=self.rack.host)
+            rack = Rack(
+                name=self.rack.name,
+                devices=list(self.rack.devices) + added,
+                host=self.rack.host,
+                shared_appium=self.rack.shared_appium,
+            )
             self._write_manifest(rack)
             self.rack = rack
         logging.getLogger(LOGGER_NAME).info(
@@ -4113,6 +4331,8 @@ class DashboardState:
         existing["rack"] = rack.name
         if rack.host:
             existing["host"] = rack.host
+        if rack.shared_appium or "shared_appium" in existing:
+            existing["shared_appium"] = rack.shared_appium
         existing["devices"] = devices
         path = self._manifest_path
         temporary = path.with_name(path.name + ".tmp")
@@ -4563,6 +4783,8 @@ class DashboardState:
             "new_devices": new_devices,
             "adb_problems": adb_problems,
             "appium_manager": {
+                "shared": self.rack.shared_appium,
+                "servers": len({int(spec.appium_port) for spec in self.rack.devices}),
                 "managed": self.appium is not None,
                 "available": bool(self.appium is not None and self.appium.available()),
                 "auto_devices": self._auto_devices,
@@ -4735,7 +4957,9 @@ class DashboardState:
                 )
             )
 
-        rack = Rack(name=name, devices=specs, host=host)
+        rack = Rack(
+            name=name, devices=specs, host=host, shared_appium=self.rack.shared_appium
+        )
         if self._manifest_path is None:
             raise ValueError(
                 "Manifest path tidak tersedia; jalankan dashboard dengan --manifest"
@@ -5167,6 +5391,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 job = self.server.state.submit_appium(
                     str(payload.get("op") or ""), payload.get("target", "all")
                 )
+            elif parsed.path == "/api/appium/mode":
+                job = self.server.state.submit_appium_mode(payload.get("shared"))
             elif parsed.path == "/api/devices/auto":
                 self._send_json(
                     self.server.state.set_auto_devices(payload.get("enabled")),

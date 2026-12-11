@@ -103,6 +103,8 @@
     appiumStart: $("appium-start"),
     appiumRestart: $("appium-restart"),
     autoDevices: $("auto-devices"),
+    appiumMode: $("appium-mode"),
+    appiumCount: $("appium-count"),
     liveAppium: $("live-appium"),
     muteAll: $("mute-all"),
     appsButton: $("apps-button"),
@@ -135,6 +137,10 @@
     bulkItems: $("bulk-items"),
     bulkPreview: $("bulk-preview"),
     dryRunWrap: $("dry-run-wrap"),
+    randomTextWrap: $("random-text-wrap"),
+    randomText: $("random-text-toggle"),
+    randomTopicWrap: $("random-topic-wrap"),
+    randomTopic: $("random-topic"),
     dryRun: $("dry-run-toggle"),
     hint: $("hint"),
     submit: $("submit"),
@@ -625,6 +631,44 @@
       ? "appium tidak ditemukan di PATH. Install: npm install -g appium"
       : "Nyalakan server Appium yang mati (yang sudah jalan dibiarkan)";
     if (document.activeElement !== els.autoDevices) els.autoDevices.checked = Boolean(info.auto_devices);
+    if (document.activeElement !== els.appiumMode && !state.modeBusy) {
+      els.appiumMode.value = info.shared ? "shared" : "per-device";
+    }
+    els.appiumMode.disabled = missing || devices().length === 0 || state.modeBusy;
+    const count = info.servers || 0;
+    els.appiumCount.textContent = count ? `· ${count} server · ${devices().length} HP` : "";
+  }
+
+  async function changeAppiumMode() {
+    const shared = els.appiumMode.value === "shared";
+    const connected = onlineDevices().length;
+    const ok = await confirmDialog({
+      title: shared ? "Pakai satu server Appium untuk semua HP?" : "Pakai satu server Appium per HP?",
+      body: [
+        shared
+          ? "Semua HP memakai satu server (port 4723). Jauh lebih hemat RAM, cocok untuk laptop dengan RAM kecil. Server lain yang tidak terpakai dimatikan."
+          : "Setiap HP mendapat server sendiri (4723, 4724, …). Lebih terpisah: kalau satu server macet, HP lain tidak ikut, tetapi butuh RAM lebih banyak.",
+        connected
+          ? `${connected} HP yang tersambung diputus sebentar lalu disambungkan lagi. Job yang sedang berjalan bisa gagal.`
+          : "Manifest rack diperbarui.",
+      ],
+      confirmLabel: "Ganti mode",
+      iconName: "refresh",
+    });
+    if (!ok) {
+      els.appiumMode.value = shared ? "per-device" : "shared";
+      return;
+    }
+    state.modeBusy = true;
+    try {
+      await post("/api/appium/mode", { shared });
+      toast(shared ? "Beralih ke satu server Appium…" : "Beralih ke satu server per HP…", "info");
+    } catch (error) {
+      toast(error.message, "bad");
+    } finally {
+      state.modeBusy = false;
+      setTimeout(refreshStatus, 400);
+    }
   }
 
   async function appium(op, target = "all") {
@@ -1178,7 +1222,29 @@
     return Boolean(platform && (platform.dry_run || []).includes(els.action.value) && !els.bulkToggle.checked);
   }
 
+  // "Teks acak per HP": post only, single (non-bulk) mode.
+  function randomTextOn() {
+    return !els.randomTextWrap.hidden && els.randomText.checked;
+  }
+
+  function syncRandomText() {
+    const allowed = els.action.value === "post" && !els.bulkToggle.checked;
+    els.randomTextWrap.hidden = !allowed;
+    if (!allowed) els.randomText.checked = false;
+    const on = randomTextOn();
+    els.randomTopicWrap.hidden = !on;
+    const field = textField();
+    if (field) field.closest("label").hidden = on;
+    const ai = els.fields.querySelector(".ai-row");
+    if (ai) ai.hidden = on;
+    const status = state.status && state.status.ai_text;
+    els.randomTextWrap.querySelector("small").textContent = status && status.enabled
+      ? "AI menulis teks berbeda untuk setiap HP. Kalau AI gagal atau kurang, sisanya diisi teks cadangan acak."
+      : "AI tidak aktif: setiap HP mendapat teks cadangan acak yang berbeda.";
+  }
+
   function syncModeControls() {
+    syncRandomText();
     const dry = canDryRun();
     els.dryRunWrap.hidden = !dry;
     if (!dry) els.dryRun.checked = false;
@@ -1382,6 +1448,7 @@
     const params = {};
     for (const input of els.fields.querySelectorAll("[data-field]")) {
       const name = input.dataset.field;
+      if (!names.includes(name)) continue; // e.g. Teks while "Teks acak" is on
       const value = input.value.trim();
       if (!value && !OPTIONAL_FIELDS.has(name)) {
         const meta = FIELD_LABELS[name];
@@ -1449,6 +1516,11 @@
         if (!items.length) throw new Error("isi minimal satu item");
         const problems = bulkProblems();
         if (problems.length) throw new Error(`Perbaiki ${problems.length} baris yang salah dulu`);
+      } else if (randomTextOn()) {
+        params = collectParams(names.filter((name) => name !== "text"));
+        delete params.text;
+        const topic = els.randomTopic.value.trim();
+        if (topic) params.topic = topic;
       } else {
         params = collectParams(names);
       }
@@ -1474,6 +1546,7 @@
           ? { platform: platform.key, action, target: udid, items }
           : { platform: platform.key, action, target: udid, params };
         if (dryRun) body.dry_run = true;
+        if (!items && randomTextOn()) body.text_mode = "random";
         const job = await post(items ? "/api/bulk" : "/api/action", body);
         ids.push(job.id);
       }
@@ -1780,6 +1853,7 @@
   els.action.addEventListener("change", renderFields);
   els.bulkToggle.addEventListener("change", syncModeControls);
   els.dryRun.addEventListener("change", syncModeControls);
+  els.randomText.addEventListener("change", syncModeControls);
   els.bulkItems.addEventListener("input", renderBulkPreview);
   els.form.addEventListener("submit", submitAction);
   els.connectAll.addEventListener("click", () => connectDevices(null, els.connectAll));
@@ -1787,6 +1861,7 @@
   els.appiumStart.addEventListener("click", () => appium("start"));
   els.appiumRestart.addEventListener("click", () => restartAppium("all"));
   els.autoDevices.addEventListener("change", toggleAutoDevices);
+  els.appiumMode.addEventListener("change", changeAppiumMode);
   els.muteAll.addEventListener("click", muteAll);
   els.appsButton.addEventListener("click", toggleAppsMenu);
   els.appsMenu.addEventListener("click", (event) => event.stopPropagation());

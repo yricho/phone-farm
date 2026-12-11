@@ -92,7 +92,11 @@
           <div class="meter"><span id="online-meter" style="width:0%"></span></div>
           <div id="health-line" class="health-line"></div>
           <div id="appium-tools" class="appium-tools" hidden>
-            <span class="appium-title">Server Appium</span>
+            <span class="appium-title">Server Appium <small id="appium-count"></small></span>
+            <select id="appium-mode" aria-label="Mode server Appium">
+              <option value="shared">Satu server untuk semua HP (hemat RAM)</option>
+              <option value="per-device">Satu server per HP</option>
+            </select>
             <div class="appium-buttons">
               <button id="appium-start" class="btn small" type="button" title="Nyalakan server Appium yang mati (yang sudah jalan dibiarkan)">
                 <svg class="ico"><use href="#i-play"/></svg><span>Start</span>
@@ -274,6 +278,14 @@
           <select id="action" class="visually-hidden" tabindex="-1" aria-hidden="true"></select>
         </div>
         <div id="fields" class="fields"></div>
+        <label id="random-text-wrap" class="check switch random-switch" hidden>
+          <input id="random-text-toggle" type="checkbox">
+          <span class="track"><span class="thumb"></span></span>
+          <span><strong>Teks acak per HP</strong><small>AI menulis teks berbeda untuk setiap HP. Kalau AI gagal atau kurang, sisanya diisi teks cadangan acak.</small></span>
+        </label>
+        <label id="random-topic-wrap" hidden>Topik (opsional)
+          <input id="random-topic" type="text" maxlength="200" placeholder="mis. kopi pagi, hujan sore, akhir pekan · kosong = bebas sesuai waktu">
+        </label>
         <label class="check switch">
           <input id="bulk-toggle" type="checkbox">
           <span class="track"><span class="thumb"></span></span>
