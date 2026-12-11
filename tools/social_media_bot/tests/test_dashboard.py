@@ -3092,6 +3092,60 @@ class AppiumAndAutoDeviceTests(unittest.TestCase):
         wait_job(state, state.submit_appium("start", "d1")["id"])
         self.assertNotIn(4724, state._auto_started)  # auto mode may help again
 
+    def test_each_phone_gets_its_own_system_port_by_rack_position(self):
+        state = self.make_state()
+        self.rack.devices[1].connect_options["extra_capabilities"] = {"appium:systemPort": 8250}
+        subset = state._connect_rack(list(self.rack.devices))
+        caps = [spec.connect_options["extra_capabilities"] for spec in subset.devices]
+        self.assertEqual(caps[0]["appium:systemPort"], 8200)
+        self.assertEqual(caps[1]["appium:systemPort"], 8250)  # manifest wins
+
+    def test_remote_appium_hosts_get_no_system_port(self):
+        rack = make_rack(2)  # host 10.0.0.5
+        state = dashboard.DashboardState(FakeBot(rack), rack)
+        self.addCleanup(state.shutdown)
+        subset = state._connect_rack(list(rack.devices))
+        self.assertNotIn("extra_capabilities", subset.devices[0].connect_options)
+
+    def test_switch_to_one_shared_server_and_back(self):
+        state = self.make_state()
+        self.assertFalse(state.status()["appium_manager"]["shared"])
+
+        done = wait_job(state, state.submit_appium_mode(True)["id"])
+
+        self.assertEqual(done["status"], "succeeded")
+        saved = json.loads(self.manifest.read_text())
+        self.assertTrue(saved["shared_appium"])
+        self.assertEqual({d["appium_port"] for d in saved["devices"]}, {4723})
+        self.assertEqual(saved["note"], "kept")
+        self.assertIn(("stop", 4724), self.appium.calls)   # its RAM is freed
+        self.assertIn(("start", 4723), self.appium.calls)
+        self.assertEqual(sorted(done["result"]["reconnected"]), ["d0", "d1"])
+        self.assertIn("satu server untuk semua HP", done["message"])
+        info = state.status()["appium_manager"]
+        self.assertEqual((info["shared"], info["servers"]), (True, 1))
+
+        # Restarting the shared server touches every phone
+        self.appium.calls.clear()
+        done = wait_job(state, state.submit_appium("restart", "d1")["id"])
+        self.assertEqual(self.appium.calls, [("restart", 4723)])
+        self.assertEqual(sorted(done["result"]["ports"]["4723"]["udids"]), ["d0", "d1"])
+
+        # New phones join the shared server too
+        added = state.add_devices(["NEW"])
+        self.assertEqual(added[0].appium_port, 4723)
+
+        done = wait_job(state, state.submit_appium_mode(False)["id"])
+        saved = json.loads(self.manifest.read_text())
+        self.assertFalse(saved["shared_appium"])
+        self.assertEqual([d["appium_port"] for d in saved["devices"]], [4723, 4724, 4725])
+        self.assertIn("satu server per HP", done["message"])
+
+        done = wait_job(state, state.submit_appium_mode(False)["id"])
+        self.assertEqual(done["message"], "Mode Appium tidak berubah")
+        with self.assertRaises(ValueError):
+            state.submit_appium_mode("yes")
+
     def test_auto_mode_is_off_by_default_and_the_toggle_persists(self):
         state = self.make_state()
         state._auto_manage({"at": 0, "adb": {"NEW": "device"}, "appium": {}})
@@ -3335,6 +3389,107 @@ class PreparePhoneTests(unittest.TestCase):
             done = wait_job(state, state.submit_connect()["id"])
         self.assertEqual(done["result"]["prepared"], {"d1": ["Perlindungan dari sentuhan tidak sengaja"]})
         self.assertIn("dimatikan: Perlindungan dari sentuhan tidak sengaja", done["message"])
+
+
+class FakeAiText:
+    """OpenRouterTextGenerator stand-in: numbered texts, or a failure."""
+
+    model = "fake/model"
+
+    def __init__(self, fail_after=None, repeat=False):
+        self.calls = []
+        self.fail_after = fail_after
+        self.repeat = repeat
+
+    def generate_many(self, topic="", count=3):
+        self.calls.append((topic, count))
+        if self.fail_after is not None and len(self.calls) > self.fail_after:
+            raise dashboard.AiTextError("OpenRouter: 429 rate limited")
+        if self.repeat:
+            return ["Teks yang sama terus."] * count
+        start = sum(c for _t, c in self.calls[:-1])
+        return [f"Status AI nomor {start + i + 1} tentang {topic or 'hari ini'}." for i in range(count)]
+
+    def generate(self, topic=""):
+        return self.generate_many(topic, 1)[0]
+
+
+class RandomPostTextTests(unittest.TestCase):
+    """Random post texts: AI first, offline texts when the AI cannot help."""
+
+    def make_state(self, ai, count=7):
+        rack = make_rack(count)
+        self.posted = {}
+
+        def post(driver, text):
+            return {"post_text": text, "status": "posted"}
+
+        bot = FakeBot(rack)
+        original = bot.run_on_devices
+
+        def run(action, udids=None, **kwargs):
+            results = original(action, udids, **kwargs)
+            for udid, task in results.items():
+                if task.ok:
+                    self.posted[udid] = task.result
+            return results
+
+        bot.run_on_devices = run
+        state = dashboard.DashboardState(
+            bot, rack, actions={"post": post}, ai_text_generator=ai
+        )
+        self.addCleanup(state.shutdown)
+        return state
+
+    def run_random(self, state, **params):
+        job = state.submit_action("post", "all", dict(params), text_mode="random")
+        return wait_job(state, job["id"])
+
+    def test_every_phone_gets_its_own_ai_text_in_few_requests(self):
+        ai = FakeAiText()
+        state = self.make_state(ai, count=7)
+        done = self.run_random(state, topic="  kopi   pagi ")
+
+        self.assertEqual(done["status"], "succeeded")
+        self.assertEqual(ai.calls, [("kopi pagi", 5), ("kopi pagi", 2)])  # batched
+        texts = [r["post_text"] for r in self.posted.values()]
+        self.assertEqual(len(set(texts)), 7)
+        self.assertTrue(all("kopi pagi" in t for t in texts))
+        self.assertTrue(all(r["text_source"] == "ai" for r in self.posted.values()))
+        self.assertIn("teks: 7 AI", done["message"])
+
+    def test_ai_failure_falls_back_to_offline_texts(self):
+        ai = FakeAiText(fail_after=1)  # first batch ok, then rate limited
+        state = self.make_state(ai, count=7)
+        done = self.run_random(state)
+
+        sources = sorted(r["text_source"] for r in self.posted.values())
+        self.assertEqual(sources, ["ai"] * 5 + ["dummy"] * 2)
+        texts = [r["post_text"] for r in self.posted.values()]
+        self.assertEqual(len(set(texts)), 7)
+        self.assertIn("teks: 5 AI, 2 cadangan (", done["message"])
+        self.assertIn("429", done["message"])
+
+    def test_without_ai_every_text_is_offline(self):
+        state = self.make_state(None, count=3)
+        done = self.run_random(state)
+        self.assertTrue(all(r["text_source"] == "dummy" for r in self.posted.values()))
+        self.assertIn("teks: 3 cadangan (AI tidak aktif)", done["message"])
+
+    def test_a_model_that_repeats_itself_is_topped_up(self):
+        ai = FakeAiText(repeat=True)
+        state = self.make_state(ai, count=4)
+        self.run_random(state)
+        sources = sorted(r["text_source"] for r in self.posted.values())
+        self.assertEqual(sources, ["ai", "dummy", "dummy", "dummy"])
+        self.assertLessEqual(len(ai.calls), 4)  # gives up instead of looping
+
+    def test_topic_is_validated(self):
+        state = self.make_state(FakeAiText(), count=1)
+        with self.assertRaises(ValueError):
+            state.submit_action("post", "all", {"topic": 5}, text_mode="random")
+        job = state.submit_action("post", "all", {"topic": "x" * 500}, text_mode="random")
+        self.assertEqual(len(job["payload"]["topic"]), dashboard.MAX_TOPIC_LENGTH)
 
 
 class AdbHelperNameTests(unittest.TestCase):

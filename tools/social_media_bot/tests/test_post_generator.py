@@ -74,15 +74,34 @@ class PostTextGeneratorTests(unittest.TestCase):
                         self.assertNotIn(feeling, text)
 
     def test_day_lines_follow_the_weekday(self):
-        # 2026-11-27 is a Friday, 2026-11-25 a Wednesday (no day line)
+        # 2026-11-27 is a Friday, 2026-11-25 a Wednesday
         friday = " ".join(generator_at(9, (2026, 11, 27), seed=5).generate_many(50))
         self.assertTrue(
             any(line in friday for line in post_generator._DAY_LINES[4])
         )
+        # Every weekday has its own lines; another day's line never shows up
         wednesday = " ".join(generator_at(9, (2026, 11, 25), seed=5).generate_many(50))
-        for lines in post_generator._DAY_LINES.values():
+        for day, lines in post_generator._DAY_LINES.items():
+            if day == 2:
+                continue
             for line in lines:
                 self.assertNotIn(line, wednesday)
+
+    def test_a_big_rack_gets_varied_texts(self):
+        texts = generator_at(9, seed=1).generate_many(50)
+        self.assertEqual(len(set(texts)), 50)
+        many = [generator_at(20, seed=seed)._compose() for seed in range(400)]
+        self.assertGreater(len(set(many)), 360)
+
+    def test_openers_are_not_doubled(self):
+        for seed in range(200):
+            text = generator_at(9, (2026, 11, 27), seed=seed)._compose()
+            first_words = text.split(".")
+            self.assertFalse(
+                any(part.strip().startswith("Akhirnya") for part in first_words[1:2])
+                and first_words[0].startswith("Akhirnya"),
+                text,
+            )
 
 
 if __name__ == "__main__":

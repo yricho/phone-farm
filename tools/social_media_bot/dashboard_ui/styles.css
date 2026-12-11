@@ -493,6 +493,8 @@ label.switch input:focus-visible + .track { box-shadow: 0 0 0 3px var(--accent-s
 /* Appium servers + automatic device detection (sidebar) */
 .appium-tools { display: grid; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .appium-title { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.appium-title small { font-weight: 500; letter-spacing: 0; text-transform: none; }
+#appium-mode { width: 100%; font-size: 12px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card-2); color: var(--text); }
 .appium-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .appium-buttons .btn { justify-content: center; }
 .auto-switch { font-size: 12px; align-items: flex-start; }
@@ -521,6 +523,8 @@ label.switch input:focus-visible + .track { box-shadow: 0 0 0 3px var(--accent-s
 .char-count.warn { color: var(--warn); }
 label.switch small { display: block; color: var(--muted); font-size: 12px; font-weight: 500; margin-top: 2px; }
 label.switch strong { font-weight: 650; }
+.random-switch { padding: 10px 12px; border-radius: var(--radius-sm); border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.random-switch small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 2px; }
 .test-switch { padding: 10px 12px; border-radius: var(--radius-sm); border: 1px dashed color-mix(in srgb, var(--warn) 55%, var(--line)); background: var(--warn-soft); }
 .test-switch input:checked + .track { background: var(--warn); }
 .btn.primary.test { background: var(--warn); box-shadow: 0 8px 22px rgba(217, 119, 6, 0.3); }
