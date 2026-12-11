@@ -295,11 +295,15 @@ class AppiumServerManager:
         pids: List[int] = []
         for line in output.splitlines():
             if self._windows:
+                # "TCP  127.0.0.1:4723  0.0.0.0:0  LISTENING  1234". The state
+                # word is translated on some Windows languages, so a listening
+                # socket is also recognised by its empty remote address.
                 parts = line.split()
-                if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(f":{port}"):
-                    value = parts[4]
-                else:
+                if len(parts) < 5 or parts[0].upper() != "TCP" or not parts[1].endswith(f":{port}"):
                     continue
+                if parts[3].upper() != "LISTENING" and parts[2] not in {"0.0.0.0:0", "[::]:0"}:
+                    continue
+                value = parts[-1]
             else:
                 value = line.strip()
             if value.isdigit() and int(value) not in pids:
