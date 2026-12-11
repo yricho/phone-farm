@@ -42,6 +42,8 @@
     <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M12 14l4-4"/><path d="M3.3 19a10 10 0 1 1 17.4 0"/></symbol>
     <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/></symbol>
     <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></symbol>
+    <symbol id="i-volume-x" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5zM22 9l-6 6M16 9l6 6"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-5-6-5M12 19h8"/></symbol>
     <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></symbol>
@@ -135,6 +137,9 @@
           <svg class="ico"><use href="#i-maximize"/></svg>
           <input id="tile-size" type="range" min="160" max="420" value="240" aria-label="Ukuran tile">
         </label>
+        <button id="mute-all" class="btn" type="button" title="Mute suara media di HP yang dipilih (atau semua HP online)">
+          <svg class="ico"><use href="#i-volume-x"/></svg><span>Mute semua</span>
+        </button>
         <div class="apps-menu-wrap">
           <button id="apps-button" class="btn" type="button" aria-haspopup="menu" aria-expanded="false">
             <svg class="ico"><use href="#i-layers"/></svg><span>Aplikasi</span>

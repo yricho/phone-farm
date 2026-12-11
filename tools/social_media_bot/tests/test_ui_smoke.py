@@ -417,6 +417,17 @@ class DashboardUiSmokeTests(unittest.TestCase):
             {"open": True, "apps": "Facebook,Instagram,Threads,TikTok,X", "closeAll": True},
         )
 
+    def test_mute_controls_are_present(self):
+        result = self._evaluate(
+            "({"
+            "muteAll: document.getElementById('mute-all').textContent.trim(),"
+            "tileMute: Boolean(document.querySelector('#grid .tile .mute-btn'))"
+            "})",
+            97,
+        )
+        self.assertEqual(result["tileMute"], True)
+        self.assertIn(result["muteAll"], {"Mute semua", "Bunyikan semua"})
+
     def test_post_action_shows_the_ai_text_row(self):
         self._evaluate("document.getElementById('open-action').click()", 60)
         self._evaluate(
