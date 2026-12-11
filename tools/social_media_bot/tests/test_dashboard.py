@@ -3146,6 +3146,30 @@ class AppiumAndAutoDeviceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             state.submit_appium_mode("yes")
 
+    def test_a_mode_switch_in_progress_is_reported_until_it_is_done(self):
+        # Regression: the UI read "shared": false while the switch was still
+        # running and jumped back to "one server per phone".
+        state = self.make_state()
+        release = threading.Event()
+        started = threading.Event()
+        original = self.appium.start
+
+        def slow_start(port):
+            started.set()
+            release.wait(5)
+            return original(port)
+
+        self.appium.start = slow_start
+        job = state.submit_appium_mode(True)
+        self.assertTrue(started.wait(5))
+        info = state.status()["appium_manager"]
+        self.assertIs(info["mode_pending"], True)
+
+        release.set()
+        wait_job(state, job["id"])
+        info = state.status()["appium_manager"]
+        self.assertEqual((info["shared"], info["mode_pending"]), (True, None))
+
     def test_auto_mode_is_off_by_default_and_the_toggle_persists(self):
         state = self.make_state()
         state._auto_manage({"at": 0, "adb": {"NEW": "device"}, "appium": {}})

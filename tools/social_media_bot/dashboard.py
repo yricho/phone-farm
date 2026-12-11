@@ -4866,6 +4866,22 @@ class DashboardState:
             queued = sum(1 for job in self._jobs.values() if job["status"] == "queued")
             running = sum(1 for job in self._jobs.values() if job["status"] == "running")
             log_total = len(self._logs)
+            # A mode switch still queued or running: the UI keeps showing the
+            # chosen mode until it is done (the rack only changes at the end).
+            mode_jobs = sorted(
+                (
+                    job
+                    for job in self._jobs.values()
+                    if job.get("type") == "appium_mode"
+                    and job["status"] in {"queued", "running"}
+                ),
+                key=lambda job: job.get("created_at") or 0,
+            )
+            mode_pending = (
+                bool((mode_jobs[-1].get("payload") or {}).get("shared"))
+                if mode_jobs
+                else None
+            )
 
         connected = sum(1 for device in devices if device["connected"])
         return {
@@ -4893,6 +4909,7 @@ class DashboardState:
             "adb_problems": adb_problems,
             "appium_manager": {
                 "shared": self.rack.shared_appium,
+                "mode_pending": mode_pending,
                 "servers": len({int(spec.appium_port) for spec in self.rack.devices}),
                 "managed": self.appium is not None,
                 "available": bool(self.appium is not None and self.appium.available()),
