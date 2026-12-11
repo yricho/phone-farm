@@ -38,3 +38,9 @@ tools/social_media_bot/openrouter.key
 tools/social_media_bot/appium-*.log
 tools/social_media_bot/appium-*.pid
 tools/social_media_bot/automation_audit.jsonl
+
+# Social media bot: rack manifest and state are per machine (phones, ports,
+# accounts, daily usage). Start from rack-01.example.json.
+tools/social_media_bot/rack-*.json
+tools/social_media_bot/*.state.json
+!tools/social_media_bot/rack-*.example.json
